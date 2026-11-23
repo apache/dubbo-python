@@ -1,22 +1,11 @@
-## What is the purpose of the change
+## What this pull request does
 
-<!-- Please provide the Issue number and link corresponding to the PR. -->
-ISSUE: [#issue_number](issue_link)
+<!-- The problem and the chosen solution. Link the issue, such as "Fixes apache/dubbo#12345"; a small fix such as a typo needs none. -->
 
+## How it was verified
 
-## Brief changelog
+<!-- The tests added or run, and any manual checks. -->
 
+## Compatibility
 
-## Verifying this change
-
-
-<!-- Follow this checklist to help us incorporate your contribution quickly and easily: -->
-
-## Checklist
-- [x] Make sure there is a [GitHub_issue](https://github.com/apache/dubbo/issues) field for the change (usually before you start working on it). Trivial changes like typos do not require a GitHub issue. Your pull request should address just this issue, without pulling in other changes - one PR resolves one issue.
-- [ ] Each commit in the pull request should have a meaningful subject line and body.
-- [ ] Write a pull request description that is detailed enough to understand what the pull request does, how, and why.
-- [ ] Write necessary unit-test to verify your logic correction, more mock a little better when cross module dependency exist.
-- [ ] Add some description to [dubbo-website](https://github.com/apache/dubbo-website) project if you are requesting to add a feature.
-- [ ] GitHub Actions works fine on your own branch.
-- [ ] If this contribution is large, please follow the [Software Donation Guide](https://github.com/apache/dubbo/wiki/Software-donation-guide).
+<!-- Effects on the public API, wire formats, configuration or dependencies, and the documentation or samples updated. Write "None" when nothing users see changes. -->
