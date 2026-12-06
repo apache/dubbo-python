@@ -1,0 +1,321 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership. The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+import asyncio
+import struct
+from typing import Any
+
+import anyio
+import pytest
+
+from dubbo.protocol.dubbo.connection import ConnectionSettings, DubboConnection, EventBodies
+from dubbo.serialization.hessian2 import Hessian2Serialization
+from dubbo.url import URL
+from dubbo.utils.net import read_buffer
+
+pytestmark = pytest.mark.anyio
+
+
+class _Transport(asyncio.Transport):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reading = True
+
+    def get_extra_info(self, name: str, default: Any = None) -> Any:
+        return default
+
+    def is_closing(self) -> bool:
+        return False
+
+    def pause_reading(self) -> None:
+        self.reading = False
+
+    def resume_reading(self) -> None:
+        self.reading = True
+
+    def write(self, data: Any) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def _connection(
+    transport: asyncio.Transport, frames: list[bytes], *, pause_reading: bool = False, on_frame: Any = None
+) -> DubboConnection:
+    connection = DubboConnection(
+        on_frame=on_frame or (lambda _connection, _flags, _status, _request_id, body: frames.append(body)),
+        on_closed=lambda _connection: None,
+        serialization_id=2,
+        events=EventBodies.from_serialization(Hessian2Serialization(URL(protocol="dubbo"))),
+        heartbeat=None,
+        idle_timeout=60.0,
+        max_body=8 * 1024 * 1024,
+        pause_reading=pause_reading,
+    )
+    connection.connection_made(transport)
+    return connection
+
+
+def _receive(connection: DubboConnection, data: bytes) -> None:
+    buffer = connection.get_buffer(-1)
+    buffer[: len(data)] = data
+    connection.buffer_updated(len(data))
+
+
+async def test_a_frame_takes_memory_as_its_bytes_arrive() -> None:
+    frames: list[bytes] = []
+    connection = _connection(_Transport(), frames)
+    size = 8 * 1024 * 1024
+
+    _receive(connection, struct.pack(">HBBqI", 0xDABB, 0xC2, 0, 1, size))
+
+    assert len(connection.get_buffer(-1)) < 256 * 1024
+    for _ in range(size // 65536):
+        _receive(connection, b"x" * 65536)
+    assert frames == [b"x" * size]
+    connection.connection_lost(None)
+
+
+async def test_a_connection_keeps_no_buffer_of_its_own_once_a_large_frame_is_handled() -> None:
+    frames: list[bytes] = []
+    connection = _connection(_Transport(), frames)
+    size = 3 * 1024 * 1024
+
+    _receive(connection, struct.pack(">HBBqI", 0xDABB, 0xC2, 0, 1, size))
+    for _ in range(size // 65536):
+        _receive(connection, b"x" * 65536)
+
+    assert len(frames[0]) == size
+    assert connection.get_buffer(-1).obj is read_buffer().obj
+    connection.connection_lost(None)
+
+
+async def test_a_partly_received_frame_survives_another_connection_reading_into_the_shared_buffer() -> None:
+    first: list[bytes] = []
+    second: list[bytes] = []
+    one = _connection(_Transport(), first)
+    other = _connection(_Transport(), second)
+    frame = struct.pack(">HBBqI", 0xDABB, 0xC2, 0, 1, 6) + b"abcdef"
+
+    _receive(one, frame[:15])
+    _receive(other, struct.pack(">HBBqI", 0xDABB, 0xC2, 0, 2, 6) + b"zzzzzz")
+    _receive(one, frame[15:])
+
+    assert (first, second) == ([b"abcdef"], [b"zzzzzz"])
+    one.connection_lost(None)
+    other.connection_lost(None)
+
+
+async def test_a_server_connection_stops_reading_while_it_cannot_write() -> None:
+    transport = _Transport()
+    connection = _connection(transport, [], pause_reading=True)
+
+    connection.pause_writing()
+    assert not transport.reading
+    connection.resume_writing()
+    assert transport.reading
+    connection.connection_lost(None)
+
+
+async def test_a_response_too_large_fails_alone_and_the_connection_carries_on() -> None:
+    frames: list[bytes | None] = []
+    closed: list[bool] = []
+
+    class Closing(_Transport):
+        def close(self) -> None:
+            closed.append(True)
+
+    connection = _connection(Closing(), frames)
+    too_large = 8 * 1024 * 1024 + 1
+    header = struct.pack(">HBBqI", 0xDABB, 0x02, 20, 1, too_large)
+
+    _receive(connection, header + b"x" * 1000)
+    rest = too_large - 1000
+    while rest > 65536:
+        _receive(connection, b"x" * 65536)
+        rest -= 65536
+    _receive(connection, b"x" * rest + struct.pack(">HBBqI", 0xDABB, 0x02, 20, 2, 3) + b"abc")
+
+    assert (frames, closed) == ([None, b"abc"], [])
+    connection.connection_lost(None)
+
+
+async def test_a_request_too_large_closes_the_connection() -> None:
+    frames: list[bytes | None] = []
+    closed: list[bool] = []
+
+    class Closing(_Transport):
+        def close(self) -> None:
+            closed.append(True)
+
+    connection = _connection(Closing(), frames)
+
+    _receive(connection, struct.pack(">HBBqI", 0xDABB, 0xC2, 0, 1, 8 * 1024 * 1024 + 1))
+
+    assert (frames, closed) == ([], [True])
+    connection.connection_lost(None)
+
+
+async def test_an_event_response_too_large_is_dropped_without_failing_a_call() -> None:
+    frames: list[bytes | None] = []
+    connection = _connection(_Transport(), frames)
+    too_large = 8 * 1024 * 1024 + 1
+
+    _receive(connection, struct.pack(">HBBqI", 0xDABB, 0x22, 20, 1, too_large) + b"x" * 1000)
+    rest = too_large - 1000
+    while rest > 65536:
+        _receive(connection, b"x" * 65536)
+        rest -= 65536
+    _receive(connection, b"x" * rest + struct.pack(">HBBqI", 0xDABB, 0x02, 20, 2, 3) + b"abc")
+
+    assert frames == [b"abc"]
+    connection.connection_lost(None)
+
+
+async def test_frames_pipelined_after_a_large_one_are_kept_as_the_buffer_moves_on() -> None:
+    frames: list[bytes | None] = []
+    connection = _connection(_Transport(), frames)
+    size = 100_000
+    following = struct.pack(">HBBqI", 0xDABB, 0x02, 20, 2, 6) + b"abcdef"
+
+    _receive(connection, struct.pack(">HBBqI", 0xDABB, 0x02, 20, 1, size) + b"x" * 15)
+    _receive(connection, b"x" * 65_500)
+    _receive(connection, b"x" * (size - 65_515) + following[:10])
+    _receive(connection, following[10:])
+
+    assert frames == [b"x" * size, b"abcdef"]
+    connection.connection_lost(None)
+
+
+async def test_a_frame_handler_that_raises_closes_the_connection_and_is_logged(caplog) -> None:
+    closed: list[bool] = []
+
+    class Closing(_Transport):
+        def close(self) -> None:
+            closed.append(True)
+
+    def refuse(*_: object) -> None:
+        raise RuntimeError("cannot handle")
+
+    connection = _connection(Closing(), [], on_frame=refuse)
+
+    _receive(connection, struct.pack(">HBBqI", 0xDABB, 0x02, 20, 1, 3) + b"abc")
+
+    assert closed == [True]
+    [record] = caplog.records
+    assert (record.levelname, record.exc_info[1].args) == ("ERROR", ("cannot handle",))
+    connection.connection_lost(None)
+
+
+@pytest.mark.parametrize("body", [b"\x05ab", b"", b"\x04some"], ids=["truncated", "empty", "unknown-event"])
+async def test_an_event_that_is_not_readable_or_not_known_leaves_the_connection_as_it_was(body: bytes) -> None:
+    written: list[bytes] = []
+    closed: list[bool] = []
+
+    class Recording(_Transport):
+        def write(self, data: Any) -> None:
+            written.append(bytes(data))
+
+        def close(self) -> None:
+            closed.append(True)
+
+    connection = _connection(Recording(), [])
+
+    # An event request, in the serialization of the connection, that wants no answer.
+    _receive(connection, struct.pack(">HBBqI", 0xDABB, 0xA2, 0, 7, len(body)) + body)
+
+    assert (written, closed, connection.readonly) == ([], [], False)
+    connection.connection_lost(None)
+
+
+async def test_an_event_in_another_serialization_that_wants_no_answer_is_ignored() -> None:
+    written: list[bytes] = []
+
+    class Recording(_Transport):
+        def write(self, data: Any) -> None:
+            written.append(bytes(data))
+
+    connection = _connection(Recording(), [])
+
+    _receive(connection, struct.pack(">HBBqI", 0xDABB, 0xA0 | 23, 0, 7, 1) + b"\xaf")
+
+    assert (written, connection.readonly) == ([], False)
+    connection.connection_lost(None)
+
+
+@pytest.mark.parametrize(
+    ("serialization_id", "body"), [(2, b"N"), (23, b"\xaf")], ids=["its-own-serialization", "another-serialization"]
+)
+async def test_a_heartbeat_is_answered_in_the_serialization_it_came_in(serialization_id: int, body: bytes) -> None:
+    written: list[bytes] = []
+
+    class Recording(_Transport):
+        def write(self, data: Any) -> None:
+            written.append(bytes(data))
+
+    connection = _connection(Recording(), [])
+
+    # A two-way event request, which only a heartbeat is.
+    _receive(connection, struct.pack(">HBBqI", 0xDABB, 0xE0 | serialization_id, 0, 7, len(body)) + body)
+
+    assert written == [struct.pack(">HBBqI", 0xDABB, 0x20 | serialization_id, 20, 7, len(body)) + body]
+    connection.connection_lost(None)
+
+
+async def test_only_a_writer_that_finds_room_writes_once_writing_resumes() -> None:
+    connection = _connection(_Transport(), [])
+    written: list[int] = []
+
+    async def write(number: int) -> None:
+        await connection.wait_writable()
+        written.append(number)
+        # As the transport does when the frame written fills its buffer again.
+        connection.pause_writing()
+
+    connection.pause_writing()
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(write, 1)
+        task_group.start_soon(write, 2)
+        await anyio.wait_all_tasks_blocked()
+        connection.resume_writing()
+        await anyio.wait_all_tasks_blocked()
+
+        assert written == [1]
+        task_group.cancel_scope.cancel()
+    connection.connection_lost(None)
+
+
+@pytest.mark.parametrize(
+    ("parameters", "message"),
+    [
+        ("connect-timeout=0", "must be positive"),
+        ("heartbeat=0", "must be positive"),
+        ("payload=0", "must be positive"),
+        ("heartbeat=60000&heartbeat.timeout=119999", "at least two heartbeats"),
+    ],
+    ids=["connect-timeout", "heartbeat", "payload", "idle-timeout-under-two-heartbeats"],
+)
+def test_connection_settings_refuse_a_value_that_would_stall_a_connection(parameters: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        ConnectionSettings.from_url(URL.parse(f"dubbo://127.0.0.1:1/test.Greeter?{parameters}"))
+
+
+def test_the_idle_timeout_of_a_connection_is_three_heartbeats_unless_set() -> None:
+    settings = ConnectionSettings.from_url(URL.parse("dubbo://127.0.0.1:1/test.Greeter?heartbeat=20000"))
+
+    assert (settings.heartbeat, settings.idle_timeout) == (20.0, 60.0)
