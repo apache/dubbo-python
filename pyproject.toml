@@ -71,6 +71,8 @@ uvloop = ["uvloop>=0.19,<1; sys_platform != 'win32'"]
 protoc = ["grpcio-tools>=1.74", "googleapis-common-protos>=1.74,<2"]
 # HTTP/3 clients and servers.
 http3 = ["ngquic>=0.2.1,<0.3"]
+# OpenTelemetry distributed tracing.
+otel = ["opentelemetry-api>=1.42,<2"]
 
 [project.urls]
 Homepage = "https://dubbo.apache.org/"
@@ -102,6 +104,10 @@ nacos = "dubbo.registry.nacos:NacosInstanceRegistry"
 [project.entry-points."apache_dubbo.metadata_report"]
 zookeeper = "dubbo.metadata.report.zookeeper:ZookeeperMetadataReport"
 nacos = "dubbo.metadata.report.nacos:NacosMetadataReport"
+
+[project.entry-points."apache_dubbo.filter"]
+otel-client-trace = "dubbo.filter.otel.trace:OtelClientTraceFilter"
+otel-server-trace = "dubbo.filter.otel.trace:OtelServerTraceFilter"
 
 [project.entry-points."apache_dubbo.cluster"]
 available = "dubbo.cluster.available:AvailableCluster"
@@ -177,8 +183,8 @@ lint = [
     "pre-commit>=4.6,<5",
     "ruff>=0.17,<0.18",
 ]
-# pydantic, whose models the tests convert.
-test = [{ include-group = "grpc" }, "pydantic>=2.7,<3", "pytest>=9.2,<10"]
+# pydantic, whose models the tests convert, and opentelemetry-sdk, which collects spans in tracing tests.
+test = [{ include-group = "grpc" }, "opentelemetry-sdk>=1.42,<2", "pydantic>=2.7,<3", "pytest>=9.2,<10"]
 type = ["ty==0.0.104", "types-protobuf>=7.35,<8"]
 
 [tool.hatch.build.targets.sdist]

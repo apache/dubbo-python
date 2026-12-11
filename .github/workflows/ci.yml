@@ -106,7 +106,7 @@ jobs:
       # pyproject.toml allows, since dependencies of the extras would raise it.
       - run: >-
           uv pip install --resolution lowest-direct
-          -e ".[zookeeper,nacos,properties,uvloop,protoc,http3]" --group test --group type "protobuf==6.31.1"
+          -e ".[zookeeper,nacos,properties,uvloop,protoc,http3,otel]" --group test --group type "protobuf==6.31.1"
       - run: uv run --no-sync pytest tests/unit tests/integration -m "not zookeeper and not nacos and not samples"
 
   integration:
