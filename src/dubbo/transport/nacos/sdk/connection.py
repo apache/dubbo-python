@@ -33,7 +33,7 @@ from dubbo.utils.net import format_address, split_address
 from ..base import _DEFAULT_PORT
 from ..exceptions import NacosError
 
-with require_optional_dependency("v2.nacos", extra="nacos"):
+with require_optional_dependency("v2.nacos", extra="nacos-sdk"):
     from v2.nacos import ClientConfig, NacosConfigService, NacosException, NacosNamingService
 
 __all__ = ["call", "client_config", "connect", "release"]

@@ -55,7 +55,7 @@ dependencies = [
     "multidict>=6.0",
     "ngh2>=0.6,<0.7",
     "h11r>=0.5,<0.6",
-    "protobuf>=6.31.1,<8",
+    "protobuf>=6.33.5,<8",
     "psutil>=5.9.5",
     "PyYAML>=6",
     # `deprecated`, which the contracts generated from proto files import.
@@ -64,7 +64,9 @@ dependencies = [
 
 [project.optional-dependencies]
 zookeeper = ["kazoo>=2.9"]
-nacos = ["nacos-sdk-python>=3.2,<3.3"]
+nacos = ["asyncnacos>=0.1,<0.2"]
+# The official Nacos client, which the URL parameter client=nacos-sdk selects.
+nacos-sdk = ["nacos-sdk-python>=3.2,<3.3"]
 properties = ["dotproperties>=0.2,<0.3"]
 uvloop = ["uvloop>=0.19,<1; sys_platform != 'win32'"]
 # protoc, and google/api/annotations.proto for proto files that declare routes with google.api.http.
@@ -146,10 +148,12 @@ gzip = "dubbo.compression.gzip:GzipCompressor"
 kazoo = "dubbo.transport.zookeeper.kazoo:KazooZookeeperClient"
 
 [project.entry-points."apache_dubbo.transport.nacos.naming"]
-sdk = "dubbo.transport.nacos.sdk:SdkNacosNamingClient"
+asyncnacos = "dubbo.transport.nacos.asyncnacos:AsyncnacosNamingClient"
+nacos-sdk = "dubbo.transport.nacos.sdk:SdkNacosNamingClient"
 
 [project.entry-points."apache_dubbo.transport.nacos.config"]
-sdk = "dubbo.transport.nacos.sdk:SdkNacosConfigClient"
+asyncnacos = "dubbo.transport.nacos.asyncnacos:AsyncnacosConfigClient"
+nacos-sdk = "dubbo.transport.nacos.sdk:SdkNacosConfigClient"
 
 [project.entry-points."apache_dubbo.transport.http.server"]
 aio = "dubbo.transport.http.aio:AioHttpServer"
@@ -246,14 +250,16 @@ markers = [
     "real_clock: waits for a thread or a process, so it runs on the real clock instead of the virtual one",
 ]
 strict_parametrization_ids = true
+# A test whose run, setup and teardown included, outlasts any test that works ends the run with the stack of every
+# thread.
+faulthandler_timeout = 300
+faulthandler_exit_on_timeout = true
 strict_xfail = true
 filterwarnings = [
     "error",
     "ignore::DeprecationWarning:v2.nacos", # The Nacos SDK declares pydantic models the deprecated way.
     # Which pydantic before 2.12 reports from its own module.
     "ignore:Support for class-based `config` is deprecated:DeprecationWarning:pydantic._internal._config",
-    # The Nacos SDK's generated module is a major older than protobuf runtimes before 6.32.
-    "ignore:Protobuf gencode version .* at nacos_grpc_service\\.proto:UserWarning",
     # The Nacos SDK leaves the files of its local cache open.
     "ignore:Exception ignored (in.|while finalizing file) <_io.FileIO name='[^']*/nacos/cache/:pytest.PytestUnraisableExceptionWarning",
 ]

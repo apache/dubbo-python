@@ -72,17 +72,31 @@ def _serving(
             process.terminate()
         else:
             process.send_signal(signal.SIGINT)
-        out, _ = process.communicate(timeout=_TIMEOUT)
+        out = _output(process)
         output.extend(out.splitlines())
 
     assert process.returncode == stopped_code or sys.platform == "win32", out
+
+
+def _output(process: subprocess.Popen[str]) -> str:
+    """Return the output of ``process`` once it ends, killing it if it runs past the timeout.
+
+    Raises:
+        subprocess.TimeoutExpired: The process ran past the timeout.
+    """
+    try:
+        return process.communicate(timeout=_TIMEOUT)[0]
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        raise
 
 
 def _wait_for_port(process: subprocess.Popen[str], port: int) -> None:
     deadline = time.monotonic() + _TIMEOUT
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            raise AssertionError(process.communicate()[0])
+            raise AssertionError(_output(process))
         try:
             socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
         except OSError:
@@ -353,7 +367,7 @@ def test_the_config_center_sample_lets_a_rule_lengthen_the_timeout_of_running_ca
             )
             assert client.stdout.readline().startswith("DEADLINE_EXCEEDED: ")
             _run(directory, "publish.py", "rule")
-            output, _ = client.communicate(timeout=_TIMEOUT)
+            output = _output(client)
     finally:
         _run(directory, "publish.py", "clear")
 
@@ -404,7 +418,7 @@ def test_the_graceful_shutdown_sample_finishes_the_call_it_is_stopped_in():
         for line in server.stdout:
             if line == "Greeting Watson...\n":
                 break
-    client_output, _ = client.communicate(timeout=_TIMEOUT)
+    client_output = _output(client)
 
     assert client_output.splitlines()[-1] == "Hello, Dr. Watson!"
     assert server_output == [

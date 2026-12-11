@@ -17,21 +17,19 @@
 
 import hashlib
 import logging
-import random
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Self
-
-import anyio
 
 from dubbo.url import URL
 from dubbo.utils import Latest, require_optional_dependency
 
 from ..base import NacosConfigClient
 from ..exceptions import NacosError
+from ..storage import MISSING_MD5, config_name, update_config
 from .connection import call, client_config, connect, release
 
-with require_optional_dependency("v2.nacos", extra="nacos"):
+with require_optional_dependency("v2.nacos", extra="nacos-sdk"):
     from v2.nacos import ConfigParam, NacosConfigService, NacosException
     from v2.nacos.common.nacos_exception import SERVER_ERROR
 
@@ -40,15 +38,8 @@ __all__ = ["SdkNacosConfigClient"]
 _logger = logging.getLogger(__name__)
 
 
-# A compare-and-set that conflicts is tried again for up to 10 s, after a wait that doubles from 0.2 s to 1 s, of
-# which a random half is spent, so that the next read comes after Nacos serves the write that won, 30 to 500 ms later.
-_CAS_TIMEOUT = 10.0  # Seconds.
-_CAS_FIRST_WAIT = 0.2  # Seconds.
-_CAS_LAST_WAIT = 1.0  # Seconds.
 # What the error message of Nacos starts with when the compare-and-set of a write fails.
 _CAS_CONFLICT = "Cas publish fail"
-# The compare-and-set MD5 that stands for a configuration that does not exist.
-_MISSING_MD5 = "0"
 # The characters, besides letters and digits, that Nacos accepts in a data ID or a group.
 _NAME_PUNCTUATION = frozenset("_-.:")
 
@@ -72,7 +63,7 @@ class SdkNacosConfigClient(NacosConfigClient):
 
     async def get(self, data_id: str, group: str) -> str | None:
         config = self._connected()
-        data_id, group = _name(data_id), _name(group)
+        data_id, group = config_name(data_id), config_name(group)
         if not self._accepted(data_id, group):
             return None
 
@@ -80,32 +71,23 @@ class SdkNacosConfigClient(NacosConfigClient):
 
     async def update(self, data_id: str, group: str, change: Callable[[str | None], str]) -> None:
         config = self._connected()
-        data_id, group = _name(data_id), _name(group)
+        data_id, group = config_name(data_id), config_name(group)
 
-        deadline = anyio.current_time() + _CAS_TIMEOUT
-        wait = _CAS_FIRST_WAIT
-        while True:
+        async def read() -> tuple[str | None, str]:
             current = await self._read(config, data_id, group)
-            content = change(current)
-            if content == current:
-                return
+            return current, hashlib.md5(current.encode()).hexdigest() if current else MISSING_MD5
 
-            expected = hashlib.md5(current.encode()).hexdigest() if current else _MISSING_MD5
-            param = ConfigParam(data_id=data_id, group=group, content=content, cas_md5=expected)
+        async def write(content: str, md5: str) -> bool:
+            param = ConfigParam(data_id=data_id, group=group, content=content, cas_md5=md5)
             # The write applies only to the content read; a write that another made in between is a conflict.
             try:
-                if await call(config.publish_config(param), f"write {data_id}"):
-                    return
+                return bool(await call(config.publish_config(param), f"write {data_id}"))
             except NacosError as error:
                 if not _conflicts(error.__cause__):
                     raise
+                return False
 
-            # A conflict reads again after a pause, unless the pause would end past the deadline.
-            pause = random.uniform(wait / 2, wait)
-            if anyio.current_time() + pause > deadline:
-                raise NacosError(f"cannot write {data_id}: it kept changing")
-            await anyio.sleep(pause)
-            wait = min(wait * 2, _CAS_LAST_WAIT)
+        await update_config(data_id, read, write, change)
 
     @asynccontextmanager
     async def watch(self, data_id: str, group: str) -> AsyncGenerator[AsyncIterator[str | None]]:
@@ -118,7 +100,7 @@ class SdkNacosConfigClient(NacosConfigClient):
             notified = True
             latest.publish(content or None)
 
-        data_id, group = _name(data_id), _name(group)
+        data_id, group = config_name(data_id), config_name(group)
         if not self._accepted(data_id, group):
             latest.publish(None)
             yield aiter(latest)
@@ -196,10 +178,6 @@ def _conflicts(error: BaseException | None) -> bool:
         and error.error_code == SERVER_ERROR
         and str(error.message).startswith(_CAS_CONFLICT)
     )
-
-
-def _name(name: str) -> str:
-    return name.replace("$", "___").replace("/", "-")
 
 
 def _valid(name: str) -> bool:

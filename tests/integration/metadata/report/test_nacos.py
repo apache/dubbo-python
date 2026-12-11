@@ -20,7 +20,6 @@ from contextlib import AsyncExitStack
 
 import anyio
 import pytest
-from v2.nacos import ConfigParam
 
 from dubbo.extension import ApplicationScope
 from dubbo.metadata import MetadataInfo
@@ -33,7 +32,7 @@ pytestmark = [pytest.mark.anyio, pytest.mark.nacos]
 
 
 @pytest.fixture
-async def storage(nacos):
+async def storage(nacos, write_nacos_config):
     app, interface = f"orders-{uuid.uuid4().hex}", f"org.example.Users{uuid.uuid4().hex}"
     async with ApplicationScope() as scope:
         url = URL.parse(f"nacos://{nacos}").replace(attributes={APPLICATION_SCOPE: scope})
@@ -43,7 +42,7 @@ async def storage(nacos):
 
         # The framework has no configuration deletion API.
         for data_id, group in ((app, "0"), (interface, "mapping")):
-            await client._connected().remove_config(ConfigParam(data_id=data_id, group=group))
+            await write_nacos_config(client, data_id, group, None)
 
 
 async def test_app_metadata_is_stored_under_its_application_and_revision(storage):

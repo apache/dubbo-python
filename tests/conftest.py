@@ -19,6 +19,7 @@
 
 import asyncio
 import gc
+import inspect
 import ipaddress
 import math
 import selectors
@@ -27,7 +28,7 @@ import sys
 import threading
 import traceback
 import typing
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
 from typing import Any, Self
 
@@ -454,6 +455,8 @@ def _is_loopback(host: str) -> bool:
 
 
 _AGAINST_SERVERS = ("zookeeper", "nacos")
+# Seconds of virtual time, and of real time, that an asynchronous test runs at most.
+_TEST_TIMEOUT = 10
 
 
 @pytest.fixture
@@ -464,31 +467,58 @@ def anyio_backend(request: pytest.FixtureRequest) -> tuple[str, dict[str, typing
     return "asyncio", {"loop_factory": VirtualClockLoop}
 
 
-@pytest.fixture(autouse=True)
-async def _bound_runtime(anyio_backend: object, request: pytest.FixtureRequest) -> AsyncIterator[None]:
-    """Fail a test instead of hanging when an asynchronous invariant breaks.
+@pytest.hookimpl(wrapper=True)
+def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> Generator[None, object, object]:
+    """Fail an asynchronous test instead of hanging when an asynchronous invariant breaks.
 
-    A test against a real ZooKeeper or Nacos runs at the server's pace and bounds its own waits.
+    The bound holds while the test function runs, inside the task that runs it, so that it fails the test and
+    leaves the fixtures of the test to close. A test against a real ZooKeeper or Nacos runs at the server's pace and
+    bounds its own waits.
+    """
+    test = pyfuncitem.obj
+    if inspect.iscoroutinefunction(test) and not any(
+        pyfuncitem.get_closest_marker(marker) for marker in _AGAINST_SERVERS
+    ):
+        pyfuncitem.obj = _bounded(test)
+    try:
+        return (yield)
+    finally:
+        pyfuncitem.obj = test
+
+
+def _bounded(test: Callable[..., typing.Awaitable[object]]) -> Callable[..., typing.Awaitable[None]]:
+    async def bounded(**kwargs: object) -> None:
+        with anyio.fail_after(_TEST_TIMEOUT) as scope:
+            # A test that keeps its event loop busy never moves the clock, so it fails after as long in real time.
+            loop = asyncio.get_running_loop()
+            watchdog = threading.Timer(
+                _TEST_TIMEOUT, loop.call_soon_threadsafe, (setattr, scope, "deadline", -math.inf)
+            )
+            watchdog.start()
+            try:
+                await test(**kwargs)
+            finally:
+                watchdog.cancel()
+
+    return bounded
+
+
+@pytest.fixture(autouse=True)
+async def _event_loop_of_test(anyio_backend: object, request: pytest.FixtureRequest) -> AsyncIterator[None]:
+    """Prepare the event loop of a test, and release what a test against Nacos leaves before the loop closes.
+
+    The virtual clock holds still while a thread of AnyIO works for the test.
 
     After a test against Nacos, the channels of grpcio that it leaves are released before its event loop closes.
     The Nacos SDK calls through grpcio, which keeps one completion queue for the process while any of its channels
     lives, and a channel lives in a reference cycle until a collection. A queue that outlives the event loop of a
     test delivers to it the events of its calls once it is closed, in the event loop of a later test.
     """
-    if any(request.node.get_closest_marker(marker) for marker in _AGAINST_SERVERS):
-        yield
-    else:
-        with anyio.fail_after(10) as scope:
-            # A test that keeps its event loop busy never moves the clock, so it fails after as long in real time.
-            loop = asyncio.get_running_loop()
-            if isinstance(loop, VirtualClockLoop):
-                loop.thread_limiter = anyio.to_thread.current_default_thread_limiter()
-            watchdog = threading.Timer(10, loop.call_soon_threadsafe, (setattr, scope, "deadline", -math.inf))
-            watchdog.start()
-            try:
-                yield
-            finally:
-                watchdog.cancel()
+    loop = asyncio.get_running_loop()
+    if isinstance(loop, VirtualClockLoop):
+        loop.thread_limiter = anyio.to_thread.current_default_thread_limiter()
+
+    yield
 
     if request.node.get_closest_marker("nacos"):
         gc.collect()
@@ -608,6 +638,8 @@ class _Steps:
         if self._remaining == 0:
             self.fired = True
             self._callback()
+            # The callback made work ready, which the loop runs once this wait returns, without waiting for I/O.
+            return self._select(0)
         return self._select(*args, **kwargs)
 
 
