@@ -645,3 +645,22 @@ def test_the_go_sample_calls_go_from_python_and_python_from_go_through_nacos(nac
     # Each server prints the trace id that the client of the other language attached.
     assert _traced(go_server) == ["[py-4bf9] SayHello(Alice)", "[py-4bf9] SayHello()"]
     assert _traced(python_server) == ["[go-1c9d] say_hello(Alice)"]
+
+
+def test_the_tracing_sample_links_client_and_server_spans():
+    directory = SAMPLES / "basics/20_tracing"
+
+    with _serving(directory, 50051, "server.py") as (_, server_output):
+        client_output = _run(directory, "client.py")
+
+    client_span = json.loads(client_output[: client_output.rindex("}") + 1])
+    reply = client_output[client_output.rindex("}") + 1 :].strip()
+    server_text = "\n".join(server_output)
+    server_span = json.loads(server_text[server_text.index("{") : server_text.rindex("}") + 1])
+
+    assert reply == "Hello, Dubbo!"
+    assert client_span["name"] == server_span["name"] == "org.apache.dubbo.samples.Greeter/greet"
+    assert client_span["kind"] == "SpanKind.CLIENT"
+    assert server_span["kind"] == "SpanKind.SERVER"
+    assert server_span["context"]["trace_id"] == client_span["context"]["trace_id"]
+    assert server_span["parent_id"] == client_span["context"]["span_id"]

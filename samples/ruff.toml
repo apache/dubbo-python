@@ -21,4 +21,4 @@ extend = "../pyproject.toml"
 
 [lint.isort]
 default-section = "first-party"
-known-third-party = ["anyio", "dubbo", "fastapi", "grpc", "hessian2", "kazoo", "pydantic", "pydantic_ai", "structlog"]
+known-third-party = ["anyio", "dubbo", "fastapi", "grpc", "hessian2", "kazoo", "opentelemetry", "pydantic", "pydantic_ai", "structlog"]

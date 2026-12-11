@@ -76,6 +76,7 @@ optional parts, such as `pip install "apache-dubbo[zookeeper]"`:
 | `uvloop` | [uvloop](https://github.com/MagicStack/uvloop), which an application runs on with `uvloop.run(main())`; not on Windows |
 | `protoc` | `grpcio-tools`, to generate contracts from `.proto` files |
 | `http3` | [ngquic](https://pypi.org/project/ngquic/), to serve and call Triple over HTTP/3 |
+| `otel` | [OpenTelemetry API](https://opentelemetry.io/), for distributed tracing filters |
 
 ## Quick start
 
