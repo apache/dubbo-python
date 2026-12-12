@@ -24,18 +24,18 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\rgreeter.proto\x12\x18org.apache.dubbo.samples\"\x1c\n\x0cHelloRequest\x12\x0c\n\x04name\x18\x01 \x01(\t\"\x1d\n\nHelloReply\x12\x0f\n\x07message\x18\x01 \x01(\t2\xc5\x01\n\x07Greeter\x12X\n\x08SayHello\x12&.org.apache.dubbo.samples.HelloRequest\x1a$.org.apache.dubbo.samples.HelloReply\x12`\n\x0eSayHelloStream\x12&.org.apache.dubbo.samples.HelloRequest\x1a$.org.apache.dubbo.samples.HelloReply0\x01\x42\x02P\x01\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\rgreeter.proto\x12\x0bgreeting.v1\"\x1c\n\x0cHelloRequest\x12\x0c\n\x04name\x18\x01 \x01(\t\"\x1d\n\nHelloReply\x12\x0f\n\x07message\x18\x01 \x01(\t2\x93\x02\n\x07Greeter\x12>\n\x08SayHello\x12\x19.greeting.v1.HelloRequest\x1a\x17.greeting.v1.HelloReply\x12\x46\n\x0eSayHelloStream\x12\x19.greeting.v1.HelloRequest\x1a\x17.greeting.v1.HelloReply0\x01\x12@\n\x08GreetAll\x12\x19.greeting.v1.HelloRequest\x1a\x17.greeting.v1.HelloReply(\x01\x12>\n\x04\x43hat\x12\x19.greeting.v1.HelloRequest\x1a\x17.greeting.v1.HelloReply(\x01\x30\x01\x42\x1c\n\x18org.apache.dubbo.samplesP\x01\x62\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'greeter_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._loaded_options = None
-  _globals['DESCRIPTOR']._serialized_options = b'P\001'
-  _globals['_HELLOREQUEST']._serialized_start=43
-  _globals['_HELLOREQUEST']._serialized_end=71
-  _globals['_HELLOREPLY']._serialized_start=73
-  _globals['_HELLOREPLY']._serialized_end=102
-  _globals['_GREETER']._serialized_start=105
-  _globals['_GREETER']._serialized_end=302
+  _globals['DESCRIPTOR']._serialized_options = b'\n\030org.apache.dubbo.samplesP\001'
+  _globals['_HELLOREQUEST']._serialized_start=30
+  _globals['_HELLOREQUEST']._serialized_end=58
+  _globals['_HELLOREPLY']._serialized_start=60
+  _globals['_HELLOREPLY']._serialized_end=89
+  _globals['_GREETER']._serialized_start=92
+  _globals['_GREETER']._serialized_end=367
 # @@protoc_insertion_point(module_scope)

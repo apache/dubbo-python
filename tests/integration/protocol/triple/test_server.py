@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pathlib import Path
+
 import anyio
 import grpc
 import pytest
@@ -23,6 +25,7 @@ from google.protobuf.wrappers_pb2 import StringValue
 import dubbo
 from dubbo import HTTPError, RpcError, Status
 from dubbo._proto.google.rpc.status_pb2 import Status as StatusMessage
+from dubbo.config import ProtocolConfig, TLSConfig
 from dubbo.protocol import Exporter
 from dubbo.protocol.triple import TripleProtocol
 from dubbo.protocol.triple.server import TripleServer
@@ -120,6 +123,36 @@ async def _grpcio_error(
             await call(StringValue(value=text), timeout=timeout)
 
     return raised.value
+
+
+@_grpcio
+@pytest.mark.parametrize("mutual", [False, True], ids=["tls", "mtls"])
+async def test_a_secure_grpc_peer_can_call_triple_across_multiple_http2_windows(impl, mutual):
+    directory = Path(__file__).resolve().parents[3] / "certificates"
+    cert = directory / "localhost-cert.pem"
+    key = directory / "localhost-key.pem"
+    provider = dubbo.Dubbo(
+        {"application": {"name": "echo"}},
+        protocols={"tri": ProtocolConfig(host="127.0.0.1", port=0)},
+        tls=TLSConfig(certfile=cert, keyfile=key, cafile=cert if mutual else None),
+    )
+    provider.export(impl)
+    trust = cert.read_bytes()
+    credentials = grpc.ssl_channel_credentials(trust, key.read_bytes() if mutual else None, trust if mutual else None)
+    value = "x" * (256 * 1024)
+
+    async with provider:
+        address = f"127.0.0.1:{provider.exported_urls[0].port}"
+        if mutual:
+            async with grpc.aio.secure_channel(address, grpc.ssl_channel_credentials(trust)) as channel:
+                call = channel.unary_unary("/test.Echo/Say", **_MESSAGES)
+                with pytest.raises(grpc.aio.AioRpcError) as rejected:
+                    await call(StringValue(value="anonymous"), timeout=3)
+                assert rejected.value.code() == grpc.StatusCode.UNAVAILABLE
+                assert impl.peer is None
+        async with grpc.aio.secure_channel(address, credentials) as channel:
+            call = channel.unary_unary("/test.Echo/Say", **_MESSAGES)
+            assert await call(StringValue(value=value), timeout=3) == StringValue(value=value + "|-")
 
 
 @_grpcio

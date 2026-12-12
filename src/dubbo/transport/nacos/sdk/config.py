@@ -211,7 +211,7 @@ def _valid(name: str) -> bool:
 
 
 async def _shut_down(service: NacosConfigService) -> None:
-    # nacos-sdk-python 3.2.0 stops its listen task by a flag it reads every five seconds, and waits for it; the task
-    # ends at once when cancelled.
-    service.grpc_client_proxy.listen_task.cancel()
+    # In nacos-sdk-python 3.2, shutdown sets the stop flag and awaits the listener before closing the RPC clients.
+    # Wake its five-second queue wait. Cancelling it during a request would cancel shutdown and leave the clients open.
+    service.grpc_client_proxy.execute_config_listen_channel.put_nowait(None)
     await service.shutdown()

@@ -23,7 +23,7 @@ import attrs
 import pytest
 
 from dubbo.extension import ApplicationScope, extensions
-from dubbo.registry import InterfaceRegistry
+from dubbo.registry import InterfaceRegistry, URLMergeProcessor
 from dubbo.registry.consumer import Consumer, register_consumer
 from dubbo.rpc.definition import Method, Service
 from dubbo.url import APPLICATION_SCOPE, CONFIG_CENTER_URL, PROVIDER_URL, URL
@@ -46,6 +46,17 @@ def test_a_consumer_accepts_providers_of_its_service_only(query, accepted):
     url = URL.parse(f"tri://10.0.0.5:50051/test.Greeter?{query}")
 
     assert (CONSUMER.prepare(url) is not None) is accepted
+
+
+@pytest.mark.parametrize(
+    ("parameters", "accepted"),
+    [({}, True), ({"protocol": "tri"}, False), ({"protocol": "dubbo"}, True), ({"protocol": "tri, dubbo"}, True)],
+)
+def test_a_consumer_selects_the_provider_protocol_by_scheme(parameters, accepted):
+    consumer = attrs.evolve(CONSUMER, parameters=parameters)
+    provider = URL.parse("dubbo://h:1/test.Greeter?group=a&version=1&protocol=tri")
+
+    assert (consumer.prepare(provider) is not None) is accepted
 
 
 def test_a_consumer_ignores_providers_of_protocols_not_installed():
@@ -294,3 +305,40 @@ def test_a_call_names_the_group_and_version_of_the_provider_alone(offered, named
 
     assert url is not None
     assert {key: url.parameters[key] for key in ("group", "version") if key in url.parameters} == named
+
+
+@pytest.mark.parametrize("discovered", [True, False])
+def test_only_a_local_reference_selects_the_url_merge_processor(discovered, isolated_extensions):
+    class Shortest:
+        def merge(self, provider, reference):
+            timeout = min(int(source["timeout"]) for source in (provider, reference))
+            return {"timeout": str(timeout), "group": "wrong", "auth": "true", "dubbo.tag": "wrong"}
+
+    extensions.register(URLMergeProcessor, "shortest", Shortest)
+    provider = URL.parse("tri://h:1/test.Greeter?group=a&version=1&timeout=100&url-merge-processor=untrusted")
+    settings = {"timeout": "600"}
+    consumer = attrs.evolve(CONSUMER, parameters=settings)
+    url = consumer.prepare(provider) if discovered else consumer.direct(provider)
+    assert url.parameters["timeout"] == "600"
+    custom = attrs.evolve(CONSUMER, parameters={**settings, "url-merge-processor": "shortest"})
+    url = custom.prepare(provider) if discovered else custom.direct(provider)
+    assert url.parameters["timeout"] == "100"
+    assert url.parameters["group"] == "a"
+    assert url.parameters["version"] == "1"
+    assert "auth" not in url.parameters
+    assert "dubbo.tag" not in url.parameters
+    assert url.attributes[PROVIDER_URL] == provider
+
+
+@pytest.mark.parametrize(("version", "port"), [("1.1", 8081), ("2", 50051)])
+def test_only_local_http1_selection_rebinds_a_published_port(version, port):
+    provider = URL.parse(
+        "tri://example.org:50051/test.Greeter?group=a&version=1&tri.http1.port=8081&tri.content-types.h1=application/json&tri.http-version=1.1&tri.content-type=application/json&Greet.tri.content-type=application/json"
+    )
+    consumer = attrs.evolve(CONSUMER, parameters={"tri.http-version": version, "tri.content-type": "application/proto"})
+    url = consumer.prepare(provider)
+    assert url.port == port
+    assert url.host == "example.org"
+    assert url.attributes[PROVIDER_URL] == provider
+    assert url.parameters["tri.content-type"] == "application/proto"
+    assert "Greet.tri.content-type" not in url.parameters

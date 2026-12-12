@@ -44,6 +44,40 @@ _WRITE_CHUNK_SIZE = 64 * 1024
 _HTTP2_TLS_VERSIONS = frozenset({"TLSv1.2", "TLSv1.3"})
 
 
+class _Credit:
+    """Batch consumed bytes across HTTP/2 streams without stalling a small window."""
+
+    def __init__(self, settings: H2ConnectionConfig) -> None:
+        ratio = settings.window_update_ratio
+        assert ratio is not None
+        self._stream = math.ceil(settings.stream_window * ratio)
+        self._connection = math.ceil(settings.connection_window * ratio)
+        self._pending: dict[int, int] = {}
+        self._total = 0
+
+    def consume(self, engine: ngh2.Connection, stream_id: int, amount: int) -> bool:
+        pending = self._pending[stream_id] = self._pending.get(stream_id, 0) + amount
+        self._total += amount
+        # The peer may have less credit than the configured window while
+        # SETTINGS are in flight or the engine is coalescing earlier reads.
+        return (
+            pending >= self._stream
+            or self._total >= self._connection
+            or engine.local_window_size() <= 0
+            or engine.local_window_size(stream_id) <= 0
+        )
+
+    def release(self, stream_id: int) -> int:
+        amount = self._pending.pop(stream_id, 0)
+        self._total -= amount
+        return amount
+
+    def take(self) -> dict[int, int]:
+        pending, self._pending = self._pending, {}
+        self._total = 0
+        return pending
+
+
 class AioH2Connection(asyncio.BufferedProtocol):
     """Runs one ngh2 engine over an asyncio transport.
 
@@ -115,7 +149,9 @@ class AioH2Connection(asyncio.BufferedProtocol):
         self._keep_alive: KeepAlive | None = None
         self._bdp = None if settings.window_fixed else BdpEstimator(settings.stream_window)
 
-        # On a client, which refuses server push, every tracked stream is one it opened.
+        # A push promise has no RPC awaiting it. Discard those responses
+        # through the existing path that releases unclaimed DATA.
+        self._credit = _Credit(settings) if settings.window_update_ratio is not None else None
         self._streams_by_id: dict[int, AioH2Stream] = {}
         # The local value until the first SETTINGS of the peer, before which streams may already open.
         self._peer_max_concurrent_streams = settings.settings[ngh2.Setting.MAX_CONCURRENT_STREAMS]
@@ -268,7 +304,13 @@ class AioH2Connection(asyncio.BufferedProtocol):
             return
 
         try:
-            self._return_credit(stream_id, amount)
+            if self._credit is not None and stream_id in self._streams_by_id:
+                if not self._credit.consume(self._engine, stream_id, amount):
+                    return
+                for source, size in self._credit.take().items():
+                    self._return_credit(source, size)
+            else:
+                self._return_credit(stream_id, amount)
         except ngh2.NGH2Error as error:
             failure = _connection_error(error)
             self._fail_connection(failure)
@@ -578,6 +620,10 @@ class AioH2Connection(asyncio.BufferedProtocol):
 
     def _handle_stream_closed(self, event: ngh2.StreamClosed) -> None:
         stream = self._streams_by_id.pop(event.stream_id, None)
+        # A stream can end before reaching its threshold. The connection
+        # still needs credit for the bytes read from that stream.
+        if self._credit is not None and (amount := self._credit.release(event.stream_id)):
+            self._return_credit(event.stream_id, amount)
         if stream is None:
             return
 

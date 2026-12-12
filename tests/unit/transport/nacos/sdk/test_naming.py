@@ -91,6 +91,9 @@ class _Registering(_Connecting):
         self.gate = None
 
     async def register_instance(self, param):
+        if not param.ephemeral:
+            self.held[param.ip, param.port] = dict(param.metadata)
+            return True
         return await self.batch_register_instances(SimpleNamespace(instances=[param]))
 
     async def batch_register_instances(self, param):
@@ -113,6 +116,20 @@ def registering(monkeypatch):
     service = _Registering()
     monkeypatch.setattr(naming, "NacosNamingService", lambda settings: service)
     return service
+
+
+@pytest.mark.anyio
+async def test_persistent_instances_are_registered_and_removed_individually(registering):
+    first = NacosInstance(host="h", port=1, ephemeral=False)
+    second = NacosInstance(host="h", port=2, ephemeral=False)
+    async with (
+        SdkNacosNamingClient(URL.parse("nacos://n")) as client,
+        client.keep_registered("service", "group", first),
+    ):
+        async with client.keep_registered("service", "group", second):
+            assert registering.held == {("h", 1): {}, ("h", 2): {}}
+        assert registering.held == {("h", 1): {}}
+    assert registering.held == {}
 
 
 @pytest.mark.anyio

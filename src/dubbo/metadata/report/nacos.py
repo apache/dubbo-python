@@ -21,11 +21,13 @@ from typing import Self
 
 import anyio
 
+from dubbo.constants import DEFAULT_ROOT, GROUP_KEY
 from dubbo.transport import nacos
 from dubbo.url import URL
 from dubbo.utils.converters import comma_separated
 
-from ..info import MetadataInfo
+from ..definition import ServiceDefinition
+from ..info import MetadataInfo, reported_metadata
 from .base import MetadataReport
 
 __all__ = ["NacosMetadataReport"]
@@ -55,6 +57,10 @@ class NacosMetadataReport(MetadataReport):
         super().__init__(url)
         self._client: nacos.NacosConfigClient | None = None
 
+    async def publish_service_definition(self, definition: ServiceDefinition) -> None:
+        group = self.url.parameters.get(GROUP_KEY, DEFAULT_ROOT)
+        await self._connected().update(definition.identifier, group, lambda old: definition.content)
+
     async def publish_app_metadata(self, metadata: MetadataInfo) -> None:
         client = self._connected()
 
@@ -65,7 +71,7 @@ class NacosMetadataReport(MetadataReport):
         client = self._connected()
 
         content = await client.get(app, revision)
-        return MetadataInfo.from_json(content) if content else None
+        return reported_metadata(content, app, revision) if content else None
 
     async def register_service_app_mapping(self, interface: str, app: str) -> None:
         client = self._connected()

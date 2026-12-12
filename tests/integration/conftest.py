@@ -153,12 +153,15 @@ class NacosProxy:
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = probe.getsockname()[1]
+            if port + 1000 > 65535:
+                continue
             try:
                 for offset in (0, 1000):
                     self._servers.append(await asyncio.start_server(self._accept(offset), "127.0.0.1", port + offset))
             except OSError:
                 for server in self._servers:
                     server.close()
+                    await server.wait_closed()
                 self._servers.clear()
         self.address = f"127.0.0.1:{port}"
 

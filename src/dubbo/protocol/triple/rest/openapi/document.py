@@ -25,11 +25,23 @@ from typing import Any
 import attrs
 
 from dubbo.constants import (
+    OPENAPI_CACHE_KEY,
+    OPENAPI_DEFAULT_CONSUMES_MEDIA_TYPES_KEY,
+    OPENAPI_DEFAULT_HTTP_METHODS_KEY,
+    OPENAPI_DEFAULT_HTTP_STATUS_CODES_KEY,
     OPENAPI_ENABLED_KEY,
+    OPENAPI_EXTERNAL_DOCS_DESCRIPTION_KEY,
+    OPENAPI_EXTERNAL_DOCS_URL_KEY,
+    OPENAPI_GROUPS_KEY,
+    OPENAPI_INFO_CONTACT_EMAIL_KEY,
+    OPENAPI_INFO_CONTACT_NAME_KEY,
+    OPENAPI_INFO_CONTACT_URL_KEY,
     OPENAPI_INFO_DESCRIPTION_KEY,
     OPENAPI_INFO_TITLE_KEY,
     OPENAPI_INFO_VERSION_KEY,
+    OPENAPI_INTERFACES_KEY,
     OPENAPI_KEY,
+    OPENAPI_NAME_STRATEGY_KEY,
     OPENAPI_PATH_KEY,
     OPENAPI_REDOC_CDN_KEY,
     OPENAPI_SECURITY_KEY,
@@ -38,12 +50,14 @@ from dubbo.constants import (
     OPENAPI_SETTINGS_KEY,
     OPENAPI_SWAGGER_UI_CDN_KEY,
     OPENAPI_SWAGGER_UI_KEY,
+    OPENAPI_VERSIONS_KEY,
+    OPENAPIS_KEY,
     REST_KEY,
 )
 from dubbo.serialization.models import Models
 from dubbo.transport.http.headers import HttpHeader
 from dubbo.url import URL
-from dubbo.utils.converters import boolean
+from dubbo.utils.converters import boolean, comma_separated
 from dubbo.utils.json import dump_json, load_json
 
 from ...routes import ServedMethod
@@ -106,7 +120,16 @@ class OpenAPI:
 
     models: Models
     path: str
-    info: dict[str, str]
+    info: dict[str, Any]
+    cache: bool = True
+    external_docs: dict[str, str] = attrs.field(factory=dict)
+    groups: tuple[str, ...] | None = None
+    versions: tuple[str, ...] | None = None
+    interfaces: tuple[str, ...] | None = None
+    default_http_methods: tuple[str, ...] = ("POST",)
+    name_strategy: str = "qualified"
+    consumes: tuple[str, ...] = ("application/json",)
+    status_codes: tuple[str, ...] = ()
     servers: tuple[str, ...] = ()
     security_schemes: dict[str, Any] = attrs.field(factory=dict)
     security: tuple[Any, ...] = ()
@@ -115,6 +138,24 @@ class OpenAPI:
     redoc_cdn: str = docs.REDOC_CDN
     _served: tuple[tuple[ServedMethod, ServedRoute], ...] = ()
     _document: bytes | None = None
+
+    @classmethod
+    def documents(cls, url: URL) -> tuple["OpenAPI", ...]:
+        """Resolve independent documents on this listener, matching longer paths first."""
+        primary = cls.from_url(url)
+        documents = [primary] if primary is not None else []
+        prefix = f"{REST_KEY}.{OPENAPIS_KEY}."
+        names = {key[len(prefix) :].partition(".")[0] for key in url.parameters if key.startswith(prefix)}
+        for name in sorted(names):
+            root = f"{prefix}{name}."
+            parameters = {_PREFIX + k[len(root) :]: v for k, v in url.parameters.items() if k.startswith(root)}
+            parameters.setdefault(_PREFIX + OPENAPI_PATH_KEY, f"{_DEFAULT_PATH}/{name}")
+            selected = cls.from_url(url.replace(parameters=parameters))
+            if selected is not None:
+                if any(document.path == selected.path for document in documents):
+                    raise ValueError(f"duplicate OpenAPI path {selected.path!r}")
+                documents.append(selected)
+        return tuple(sorted(documents, key=lambda d: len(d.path), reverse=True))
 
     @classmethod
     def from_url(cls, url: URL) -> "OpenAPI | None":
@@ -132,18 +173,59 @@ class OpenAPI:
         path = url.parameters.get(_PREFIX + OPENAPI_PATH_KEY, _DEFAULT_PATH).rstrip("/")
         if not path.startswith("/"):
             raise ValueError(f"URL parameter {_PREFIX + OPENAPI_PATH_KEY!r} must start with '/'")
-        info = {
+        info: dict[str, Any] = {
             "title": url.parameters.get(_PREFIX + OPENAPI_INFO_TITLE_KEY, _DEFAULT_TITLE),
             "version": url.parameters.get(_PREFIX + OPENAPI_INFO_VERSION_KEY, _DEFAULT_VERSION),
         }
         if description := parameters.get(_PREFIX + OPENAPI_INFO_DESCRIPTION_KEY):
             info["description"] = description
+        contact = {
+            name: value
+            for name, key in (
+                ("name", OPENAPI_INFO_CONTACT_NAME_KEY),
+                ("email", OPENAPI_INFO_CONTACT_EMAIL_KEY),
+                ("url", OPENAPI_INFO_CONTACT_URL_KEY),
+            )
+            if (value := parameters.get(_PREFIX + key))
+        }
+        if contact:
+            info["contact"] = contact
+        external = {}
+        if link := parameters.get(_PREFIX + OPENAPI_EXTERNAL_DOCS_URL_KEY):
+            external["url"] = link
+            if description := parameters.get(_PREFIX + OPENAPI_EXTERNAL_DOCS_DESCRIPTION_KEY):
+                external["description"] = description
+        methods = url.get_parameter(_PREFIX + OPENAPI_DEFAULT_HTTP_METHODS_KEY, comma_separated, ("POST",))
+        if not methods or set(methods) - {"GET", "POST"}:
+            raise ValueError("OpenAPI default HTTP methods must be GET or POST")
+        strategy = parameters.get(_PREFIX + OPENAPI_NAME_STRATEGY_KEY, "qualified")
+        if strategy not in ("default", "qualified"):
+            raise ValueError("OpenAPI name strategy must be default or qualified")
+        consumes = url.get_parameter(
+            _PREFIX + OPENAPI_DEFAULT_CONSUMES_MEDIA_TYPES_KEY, comma_separated, ("application/json",)
+        )
+        if not consumes or any(
+            t != "application/json" and not (t.startswith("application/") and t.endswith("+json")) for t in consumes
+        ):
+            raise ValueError("OpenAPI request media types must be JSON")
+        codes = url.get_parameter(_PREFIX + OPENAPI_DEFAULT_HTTP_STATUS_CODES_KEY, comma_separated, ())
+        if any(not re.fullmatch(r"[1-5][0-9]{2}", code) for code in codes):
+            raise ValueError("OpenAPI status codes must be between 100 and 599")
         servers = parameters.get(_PREFIX + OPENAPI_SERVERS_KEY, "")
         swagger_ui = _SETTINGS + OPENAPI_SWAGGER_UI_KEY
         return cls(
             models=Models(url),
             path=path,
             info=info,
+            external_docs=external,
+            cache=url.get_parameter(_PREFIX + OPENAPI_CACHE_KEY, boolean, True),
+            groups=url.get_parameter(_PREFIX + OPENAPI_GROUPS_KEY, comma_separated, None),
+            versions=url.get_parameter(_PREFIX + OPENAPI_VERSIONS_KEY, comma_separated, None),
+            interfaces=url.get_parameter(_PREFIX + OPENAPI_INTERFACES_KEY, comma_separated, None),
+            default_http_methods=methods,
+            name_strategy=strategy,
+            consumes=consumes,
+            status_codes=codes,
             servers=tuple(server.strip() for server in servers.split(",") if server.strip()),
             security_schemes=_json_parameter(parameters, OPENAPI_SECURITY_SCHEMES_KEY, dict, {}),
             security=tuple(_json_parameter(parameters, OPENAPI_SECURITY_KEY, list, [])),
@@ -161,6 +243,9 @@ class OpenAPI:
         self._served = tuple(
             (method, rest)
             for method, routes in sorted(served, key=lambda each: (each[0].service.interface, each[0].method.name))
+            if (self.groups is None or method.service.group in self.groups)
+            and (self.versions is None or method.service.version in self.versions)
+            and (self.interfaces is None or method.service.interface in self.interfaces)
             for rest in routes
             if rest.messages is not None and rest.route.include_in_schema and (default_mapping or not rest.default)
         )
@@ -200,6 +285,8 @@ class OpenAPI:
 
     def document(self) -> bytes:
         """Return the OpenAPI document as JSON, made once for each `update`."""
+        if not self.cache:
+            return dump_json(self._build()).encode()
         if self._document is None:
             self._document = dump_json(self._build()).encode()
         return self._document
@@ -213,13 +300,21 @@ class OpenAPI:
         for served, rest in self._served:
             route = rest.route
             # The default mapping takes GET too, which documentation leaves to POST, where a body fits.
-            methods = ("POST",) if rest.default else sorted(route.methods)
+            methods = self.default_http_methods if rest.default else sorted(route.methods)
             item = paths.setdefault(_CATCH_ALL.sub(r"{\1}", route.path), {})
             for http_method in methods:
                 # Another service of the same path, of another group or version, is described once.
                 if http_method.lower() not in item:
                     item[http_method.lower()] = described = operation(
-                        served, rest, http_method, schemas, taken, validation_errors
+                        served,
+                        rest,
+                        http_method,
+                        schemas,
+                        taken,
+                        validation_errors,
+                        qualified=self.name_strategy == "qualified",
+                        consumes=self.consumes,
+                        status_codes=self.status_codes,
                     )
                     if route.openapi_extra:
                         extras.append((described, route.openapi_extra))
@@ -231,6 +326,8 @@ class OpenAPI:
         for described, extra in extras:
             merge(described, extra)
         document: dict[str, Any] = {"openapi": "3.1.0", "info": self.info}
+        if self.external_docs:
+            document["externalDocs"] = self.external_docs
         if self.servers:
             document["servers"] = [{"url": server} for server in self.servers]
         document["paths"] = paths

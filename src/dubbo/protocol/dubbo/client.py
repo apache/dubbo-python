@@ -69,14 +69,16 @@ class DubboClient(Resource):
         self._serialization_id = serialization_id
         self._events = EventBodies.from_serialization(serialization)
         self._connection: DubboConnection | None = None
-        self._dialer = Dialer(self._open_connection)
+        self._dialer = Dialer(self._open_connection, parameters=url.parameters)
         self._pending: dict[int, asyncio.Future[tuple[int, bytes]]] = {}
         self._closed = False
 
     @property
     def available(self) -> bool:
         connection = self._connection
-        return not self._closed and self._dialer.connected and connection is not None and not connection.readonly
+        return not self._closed and (
+            self._dialer.lazy or (self._dialer.connected and connection is not None and not connection.readonly)
+        )
 
     async def call(self, body: bytes) -> tuple[int, bytes]:
         """Send a two-way request with ``body`` and return the status and the body of its response.
@@ -104,6 +106,25 @@ class DubboClient(Resource):
             return await future
         finally:
             del self._pending[request_id]
+
+    async def send(self, body: bytes, *, sent: bool) -> None:
+        """Submit a one-way request without allocating a response future.
+
+        Raises:
+            RpcError: The connection fails or the body is too large.
+        """
+        connection = await self._connect()
+        await connection.wait_writable()
+        if connection.closed:
+            raise RpcError(Status.UNAVAILABLE, f"the connection to {connection.peer} closed")
+        try:
+            connection.write_frame(FLAG_REQUEST, 0, next_request_id(), body)
+        except ValueError as error:
+            raise RpcError(Status.RESOURCE_EXHAUSTED, str(error)) from None
+        if sent:
+            await connection.wait_writable()
+            if connection.closed:
+                raise RpcError(Status.UNAVAILABLE, f"the connection to {connection.peer} closed during write")
 
     async def aclose(self) -> None:
         self._closed = True
@@ -161,6 +182,7 @@ class DubboClient(Resource):
             heartbeat=self._settings.heartbeat,
             idle_timeout=self._settings.idle_timeout,
             max_body=self._settings.max_body,
+            buffer_size=self._settings.buffer,
         )
 
     def _receive(

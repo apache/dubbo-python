@@ -31,6 +31,7 @@ from dubbo.constants import (
     SHUTWAIT_KEY,
 )
 from dubbo.extension import Resource, extensions
+from dubbo.protocol.media import is_http
 from dubbo.protocol.served import ServedService
 from dubbo.rpc.definition import Service, get_definition
 from dubbo.rpc.server import ServiceInvoker
@@ -40,7 +41,7 @@ from dubbo.transport.http import HttpServer
 from dubbo.transport.http.h1 import H1ServerExchange
 from dubbo.transport.http.h3 import H3Priority, H3ServerStream
 from dubbo.transport.http.headers import HttpHeader
-from dubbo.url import SSL_CONTEXT, URL
+from dubbo.url import SSL_CONTEXT, TLS_KEY_PASSWORD, URL
 from dubbo.utils.converters import boolean, milliseconds
 
 from .attachments import split_headers
@@ -49,7 +50,6 @@ from .grpc.headers import is_grpc
 from .grpc.server import serve as serve_grpc
 from .rest import RestHandler
 from .rest.cors import Cors
-from .rest.openapi import OpenAPI
 from .rest.routes import RoutedMethod, ServedRoute, served_routes
 from .routes import MethodKey, RequestKey, ServedMethod, by_request, served_methods
 from .settings import TripleSettings, transport_url
@@ -114,16 +114,19 @@ class TripleServer(Resource):
         self._parameters = url.parameters
         # A TLS context given as an object, which its parameters do not name.
         self._ssl_context = url.attributes.get(SSL_CONTEXT)
+        self._tls_key_password = url.attributes.get(TLS_KEY_PASSWORD)
         self._settings = TripleSettings.from_url(url)
         self._rest: RestHandler | None = None
-        # Plain HTTP bodies are JSON, whatever a service's own serialization.
+        # Explicit unary Triple formats and the existing REST mappings share one HTTP router.
         self._rest_json: JsonSerialization | None = None
-        if url.get_parameter(_REST_ENABLED, boolean, False):
+        self._rest_enabled = url.get_parameter(_REST_ENABLED, boolean, False)
+        self._transport = url
+        if self._rest_enabled:
             self._rest = RestHandler(
                 self._settings,
                 default_mapping=url.get_parameter(_REST_DEFAULT_MAPPING, boolean, True),
                 cors=Cors.from_url(url),
-                openapi=OpenAPI.from_url(url),
+                url=url,
             )
             self._rest_json = JsonSerialization(url)
         http3 = url.get_parameter(HTTP3_ENABLED, boolean, False)
@@ -149,7 +152,14 @@ class TripleServer(Resource):
         return self._server.address
 
     def add(
-        self, service: ServedService, definition: Service, serialization: Serialization, *, rest: bool = True
+        self,
+        service: ServedService,
+        definition: Service,
+        serialization: Serialization,
+        *,
+        rest: bool = True,
+        formats: Mapping[str, set[str]] | None = None,
+        url: URL | None = None,
     ) -> None:
         """Start routing the methods of ``definition`` to ``service``, also over plain HTTP unless ``rest`` is false.
 
@@ -159,7 +169,7 @@ class TripleServer(Resource):
                 the same group and version, or one of its HTTP routes with
                 the same method.
         """
-        routes = served_methods(service, definition, serialization)
+        routes = served_methods(service, definition, serialization, formats=formats, url=url)
         taken = routes.keys() & self.routes.keys()
         if taken:
             path, group, version = next(iter(taken))
@@ -169,10 +179,28 @@ class TripleServer(Resource):
         unexported = {key: method for key, method in self._unexported.items() if key not in routes}
         # The REST router is rebuilt first, so that a conflicting HTTP route leaves the server unchanged.
         rest_routes = self._rest_routes
+        if self._rest is None and formats and any(is_http(name) for names in formats.values() for name in names):
+            self._rest = RestHandler(self._settings, cors=Cors.from_url(self._transport), url=self._transport)
+            self._rest_json = JsonSerialization(self._transport)
         if self._rest is not None and self._rest_json is not None:
             json = self._rest_json
             added = {
-                key: served_routes(definition, method.method, json) if rest else () for key, method in routes.items()
+                key: served_routes(
+                    definition,
+                    method.method,
+                    json,
+                    path=key[0].decode().rsplit("/", 1)[0].lstrip("/"),
+                    explicit=method.formats is not None,
+                    alias=key[0] != f"/{service.path}/{method.method.name}".encode(),
+                )
+                if rest
+                and method.overloads is None
+                and (
+                    (method.formats is not None and any(is_http(name) for name in method.formats))
+                    or (self._rest_enabled and key[0] == f"/{service.path}/{method.method.name}".encode())
+                )
+                else ()
+                for key, method in routes.items()
             }
             rest_routes = {**rest_routes, **added}
             self._rest.update(
@@ -207,7 +235,10 @@ class TripleServer(Resource):
             for key in parameters.keys() | self._parameters.keys()
             if parameters.get(key) != self._parameters.get(key)
         )
-        if url.attributes.get(SSL_CONTEXT) is not self._ssl_context:
+        if (
+            url.attributes.get(SSL_CONTEXT) is not self._ssl_context
+            or url.attributes.get(TLS_KEY_PASSWORD) != self._tls_key_password
+        ):
             differing.append("TLS context")
         if differing:
             host, port = self.address
@@ -263,7 +294,11 @@ class TripleServer(Resource):
 
     async def _handle(self, stream: HttpServerStream) -> None:
         fields, attachments = split_headers(stream.request_headers)
-        if self._rest is None or is_grpc(fields.get(HttpHeader.CONTENT_TYPE)):
+        if (
+            self._rest is None
+            or is_grpc(fields.get(HttpHeader.CONTENT_TYPE))
+            or fields.get(HttpHeader.CONTENT_TYPE, b"").strip().lower().startswith(b"application/triple+")
+        ):
             await serve_grpc(stream, fields, attachments, self._found, self._settings, self._gone)
         else:
             await self._rest.serve_stream(stream, fields, attachments)

@@ -21,9 +21,10 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Self
 from urllib.parse import quote_plus, unquote_plus, urlsplit
 
-from dubbo.constants import CATEGORY_KEY, DEFAULT_ROOT, GROUP_KEY, INTERFACE_KEY, PROVIDERS_CATEGORY
+from dubbo.constants import CATEGORY_KEY, DEFAULT_ROOT, DYNAMIC_KEY, GROUP_KEY, INTERFACE_KEY, PROVIDERS_CATEGORY
 from dubbo.transport import zookeeper
 from dubbo.url import URL
+from dubbo.utils.converters import boolean
 
 from ..base import InterfaceRegistry
 
@@ -33,7 +34,7 @@ _logger = logging.getLogger(__name__)
 
 
 class ZookeeperInterfaceRegistry(InterfaceRegistry):
-    """An ``InterfaceRegistry`` in ephemeral ZooKeeper nodes named by form-encoded URLs.
+    """An ``InterfaceRegistry`` in ZooKeeper nodes named by form-encoded URLs.
 
     A URL is the node ``/{group}/{interface}/{category}/{url}``, where
     ``group`` is the URL parameter and ``dubbo`` by default, and the
@@ -52,7 +53,9 @@ class ZookeeperInterfaceRegistry(InterfaceRegistry):
     def register(self, url: URL) -> AbstractAsyncContextManager[None]:
         client = self._connected()
 
-        return client.keep_ephemeral(self._path(url))
+        if url.get_parameter(DYNAMIC_KEY, boolean, True):
+            return client.keep_ephemeral(self._path(url))
+        return client.keep_persistent(self._path(url))
 
     @asynccontextmanager
     async def subscribe(

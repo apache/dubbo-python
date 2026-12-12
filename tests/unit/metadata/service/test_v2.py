@@ -18,9 +18,20 @@
 import pytest
 
 from dubbo import RpcError, Status
+from dubbo._proto.org.apache.dubbo.metadata.metadata_service_v2_pb2 import MetadataInfoV2
 from dubbo.metadata.service.server import MetadataStore
+from dubbo.metadata.service.v2 import read_metadata_info
+from dubbo.rpc import Result
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_the_version_in_the_reply_must_match_the_requested_revision():
+    async def invoke(invocation):
+        return Result(value=MetadataInfoV2(app="demo", version="old"))
+
+    with pytest.raises(ValueError, match="another revision"):
+        await read_metadata_info(invoke, "new")
 
 
 async def test_the_metadata_service_serves_no_openapi_document():

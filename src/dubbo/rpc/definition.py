@@ -29,6 +29,7 @@ from .rest import HTTP_ATTRIBUTE, HttpRoute
 from .stream import BidiStream, ClientStream, ReceiveStream, SendStream, ServerStream, Stream
 
 __all__ = [
+    "DispatchKey",
     "Handler",
     "JavaType",
     "Method",
@@ -40,6 +41,7 @@ __all__ = [
     "get_contract_methods",
     "get_definition",
     "method",
+    "method_key",
     "service",
 ]
 
@@ -198,28 +200,42 @@ class Service:
     Attributes:
         interface: Service name shared with other languages, such as
             ``"com.example.UserService"``.
-        methods: Methods of the service, with distinct names.
+        methods: Methods of the service. Unary Java methods may share a
+            name if their parameter types distinguish the signatures.
+        java_interface: Additional registry name for Triple when the Java
+            interface and the protobuf service have different packages.
 
     Raises:
-        ValueError: Two methods have the same name.
+        ValueError: Two methods have the same signature, or a streaming
+            or HTTP method is overloaded.
     """
 
     interface: str
     methods: tuple[Method, ...] = attrs.field(converter=tuple)
-    _by_name: dict[str, Method] = attrs.field(
-        init=False,
-        eq=False,
-        repr=False,
-        default=attrs.Factory(lambda self: {method.name: method for method in self.methods}, takes_self=True),
-    )
+    java_interface: str | None = None
+    _by_name: dict[str, Method] = attrs.field(init=False, eq=False, repr=False)
+    _overloaded: frozenset[str] = attrs.field(init=False, eq=False, repr=False)
 
     def __attrs_post_init__(self) -> None:
-        if len(self._by_name) == len(self.methods):
-            return
+        by_name: dict[str, Method] = {}
+        overloaded: set[str] = set()
+        for method in self.methods:
+            if method.name in by_name:
+                overloaded.add(method.name)
+            by_name[method.name] = method
 
-        names = [method.name for method in self.methods]
-        duplicates = sorted({name for name in names if names.count(name) > 1})
-        raise ValueError(f"{self.interface} defines methods more than once: {', '.join(duplicates)}")
+        for name in sorted(overloaded):
+            signatures = []
+            for method in self.methods:
+                if method.name != name:
+                    continue
+                signature = tuple(parameter.type for parameter in method.request)
+                if method.rpc_type is not RpcType.UNARY or method.http_routes or signature in signatures:
+                    raise ValueError(f"{self.interface} defines methods more than once: {name}")
+                signatures.append(signature)
+
+        object.__setattr__(self, "_by_name", by_name)
+        object.__setattr__(self, "_overloaded", frozenset(overloaded))
 
     @classmethod
     def from_implementation(cls, implementation: object) -> Self:
@@ -246,18 +262,30 @@ class Service:
             for attribute, method in built.methods.items()
         ]
 
-        return cls(interface=built.service.interface, methods=methods)
+        return cls(interface=built.service.interface, methods=methods, java_interface=built.service.java_interface)
 
     def method(self, name: str) -> Method:
         """Return the method called ``name``.
 
         Raises:
-            KeyError: The service has no such method.
+            KeyError: The service has no such method, or the name is overloaded.
         """
+        if name in self._overloaded:
+            raise KeyError(f"{self.interface}.{name} is overloaded, select a signature from methods")
         try:
             return self._by_name[name]
         except KeyError:
             raise KeyError(f"{self.interface} has no method {name!r}") from None
+
+
+DispatchKey = str | tuple[str, tuple[Any, ...]]
+
+
+def method_key(service: Service, name: str, method: Method) -> DispatchKey:
+    """Identify a local handler or codec by name, adding declared types only for overloads."""
+    if name not in service._overloaded:
+        return name
+    return name, tuple(parameter.type for parameter in method.request)
 
 
 # Declarations hold what the decorators are given. Definitions are built from
@@ -268,6 +296,7 @@ class Service:
 @attrs.define(frozen=True, kw_only=True)
 class _ServiceDeclaration:
     interface: str
+    java_interface: str | None
 
 
 @attrs.define(frozen=True, kw_only=True)
@@ -293,8 +322,12 @@ class _Contract:
     side: _Side | None
 
 
-def service(interface: str) -> Callable[[C], C]:
+def service(interface: str, *, java_interface: str | None = None) -> Callable[[C], C]:
     """Declare a class as the contract of a service called ``interface``.
+
+    If the Java package differs from the protobuf package, ``java_interface``
+    names the additional interface to register and discover over Triple.
+    The service still serves requests at ``/{interface}/{method}``.
 
     Each public method is a method of the service. A unary method is an
     ``async def``, the same for callers and implementations. A streaming
@@ -338,7 +371,7 @@ def service(interface: str) -> Callable[[C], C]:
     """
 
     def decorate(cls: C) -> C:
-        setattr(cls, _SERVICE_ATTRIBUTE, _ServiceDeclaration(interface=interface))
+        setattr(cls, _SERVICE_ATTRIBUTE, _ServiceDeclaration(interface=interface, java_interface=java_interface))
         return cls
 
     return decorate
@@ -351,6 +384,10 @@ def method(name: str) -> Callable[[F], F]:
 
         @dubbo.method("getUser")
         async def get_user(self, id: int) -> User: ...
+
+    Use separate Python methods with the same wire name to declare Java
+    overloads. The Java parameter types must be distinct after type erasure.
+    A caller selects the signature by calling its Python method.
 
     Raises:
         ValueError: ``name`` is empty.
@@ -374,7 +411,7 @@ def get_definition(contract: object) -> Service:
         TypeError: ``contract`` is not and does not implement a service
             contract, or the contract declares a member that cannot be a
             method, or leaves a type unannotated or unresolvable.
-        ValueError: The contract gives two methods the same name.
+        ValueError: The contract declares an invalid overload.
     """
     return _built(contract).service
 
@@ -473,7 +510,9 @@ def _build(contract: type) -> _Contract:
 
     return _Contract(
         contract=contract,
-        service=Service(interface=declaration.interface, methods=tuple(methods.values())),
+        service=Service(
+            interface=declaration.interface, methods=tuple(methods.values()), java_interface=declaration.java_interface
+        ),
         methods=MappingProxyType(methods),
         side=next(iter(sides), None),
     )

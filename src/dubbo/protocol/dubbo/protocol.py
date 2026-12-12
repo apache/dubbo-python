@@ -19,11 +19,15 @@ from dubbo.constants import (
     DEFAULT_DUBBO_PORT,
     DEFAULT_JAVA_SERIALIZATION,
     GROUP_KEY,
+    LAZY_KEY,
+    RECONNECT_INTERVAL_KEY,
+    RECONNECT_KEY,
     SERIALIZATION_IDS,
     SERIALIZATION_KEY,
     VERSION_KEY,
 )
 from dubbo.protocol.base import Protocol
+from dubbo.protocol.java import select_serialization
 from dubbo.protocol.served import ClientPool, MessagesCache, ServedExporter, ServedService, Servers
 from dubbo.rpc.definition import Service
 from dubbo.rpc.invocation import Invoker
@@ -65,7 +69,7 @@ class DubboProtocol(Protocol):
         self._codecs: MessagesCache[DubboServiceMessages] = MessagesCache()
 
     async def export(self, url: URL, definition: Service, invoker: Invoker) -> ServedExporter:
-        url = _with_defaults(url)
+        url = _with_defaults(select_serialization(url, definition, server=True))
         serialization, serialization_id = _serialization(url)
         service = ServedService(
             interface=definition.interface,
@@ -84,16 +88,19 @@ class DubboProtocol(Protocol):
         return ServedExporter(server=server, service=service, url=url.replace(port=server.address[1]))
 
     async def refer(self, url: URL, definition: Service) -> Invoker:
-        url = _with_defaults(url)
+        url = _with_defaults(select_serialization(url, definition, server=False))
         serialization, serialization_id = _serialization(url)
         codecs = self._get_codecs(url, serialization, definition)
-        key = (url.host, url.port, serialization_id, ConnectionSettings.from_url(url))
-        client = await self._clients.acquire(key, lambda: DubboClient(url, serialization, serialization_id))
+        policy = tuple(url.parameters.get(key) for key in (LAZY_KEY, RECONNECT_KEY, RECONNECT_INTERVAL_KEY))
+        key = (url.host, url.port, serialization_id, ConnectionSettings.from_url(url), policy)
+        connections = await self._clients.connections(
+            url, key, lambda: DubboClient(url, serialization, serialization_id)
+        )
 
         try:
-            return DubboInvoker(url, definition, client, codecs, self._clients)
+            return DubboInvoker(url, definition, connections, codecs, self._clients)
         except BaseException:
-            await self._clients.release(client)
+            await self._clients.release_connections(connections)
             raise
 
     def announce_shutdown(self) -> None:

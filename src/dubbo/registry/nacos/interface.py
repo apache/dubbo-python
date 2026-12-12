@@ -23,9 +23,11 @@ from typing import Self
 from dubbo.constants import (
     CATEGORY_KEY,
     CONSUMERS_CATEGORY,
+    DYNAMIC_KEY,
     GROUP_KEY,
     INTERFACE_KEY,
     PATH_KEY,
+    PROTOCOL_KEY,
     PROVIDERS_CATEGORY,
     VERSION_KEY,
 )
@@ -40,7 +42,6 @@ __all__ = ["NacosInterfaceRegistry"]
 
 _logger = logging.getLogger(__name__)
 
-_PROTOCOL_KEY = "protocol"
 _REGISTER_CONSUMER_URL_KEY = "register-consumer-url"
 _ANY = "*"
 
@@ -142,17 +143,22 @@ def _instance(url: URL) -> nacos.NacosInstance:
     metadata = {
         **url.parameters,
         CATEGORY_KEY: url.parameters.get(CATEGORY_KEY, PROVIDERS_CATEGORY),
-        _PROTOCOL_KEY: url.protocol,
+        PROTOCOL_KEY: url.protocol,
         PATH_KEY: url.path,
     }
-    return nacos.NacosInstance(host=url.host, port=url.port or 0, metadata=metadata)
+    return nacos.NacosInstance(
+        host=url.host,
+        port=url.port or 0,
+        metadata=metadata,
+        ephemeral=url.get_parameter(DYNAMIC_KEY, boolean, True),
+    )
 
 
 def _urls(instances: list[nacos.NacosInstance], service: str) -> list[URL]:
     urls = []
     for instance in instances:
         parameters = dict(instance.metadata)
-        protocol = parameters.pop(_PROTOCOL_KEY, None)
+        protocol = parameters.pop(PROTOCOL_KEY, None)
         if not protocol:
             _logger.warning(
                 "Ignoring the instance %s:%d of %s, which names no protocol", instance.host, instance.port, service

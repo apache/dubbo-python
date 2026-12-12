@@ -31,11 +31,17 @@ def test_a_registry_setting_that_is_not_a_boolean_is_rejected(check):
 
 def test_the_description_of_the_application_is_published_with_its_services():
     application = ApplicationConfig(
-        name="orders", owner="alice,bob", organization="shop", architecture="trade", environment="test"
+        name="orders",
+        version="2026.1",
+        owner="alice,bob",
+        organization="shop",
+        architecture="trade",
+        environment="test",
     )
 
     assert published_parameters(to_url_parameters(application)) == {
         "application": "orders",
+        "application.version": "2026.1",
         "owner": "alice,bob",
         "organization": "shop",
         "architecture": "trade",

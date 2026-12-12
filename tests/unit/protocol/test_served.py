@@ -36,6 +36,8 @@ pytestmark = pytest.mark.anyio
 
 
 class _Client:
+    available = True
+
     def __init__(self) -> None:
         self.closed = False
 
@@ -289,10 +291,47 @@ async def test_closing_a_pooled_invoker_twice_gives_back_its_share_once() -> Non
     url = URL(protocol="dubbo", host="127.0.0.1", port=1)
     client = await pool.acquire("a", _Client)
     await pool.acquire("a", _Client)
-    invoker = PooledInvoker(url, client, pool)
+    invoker = PooledInvoker(url, (client,), pool)
 
     await invoker.aclose()
     await invoker.aclose()
 
     assert not client.closed
     await pool.aclose()
+
+
+async def test_acquiring_a_group_rolls_back_only_its_own_shares_on_failure():
+    pool: ClientPool[_Client] = ClientPool()
+    url = URL.parse("tri://test:1?shareconnections=3")
+    [original] = await pool.connections(url.update_parameters({"shareconnections": "1"}), "endpoint", _Client)
+    extra = _Client()
+    clients = iter([extra])
+
+    def create():
+        if client := next(clients, None):
+            return client
+        raise OSError("cannot open last connection")
+
+    with pytest.raises(OSError, match="cannot open last"):
+        await pool.connections(url, "endpoint", create)
+    assert not original.closed
+    assert extra.closed
+    await pool.release(original)
+    assert original.closed
+
+
+async def test_rotation_skips_lost_connections_and_reuses_them_after_recovery():
+    pool: ClientPool[_Client] = ClientPool()
+    url = URL.parse("tri://test:1?shareconnections=2")
+    connections = await pool.connections(url, "endpoint", _Client)
+    invoker = PooledInvoker(url, connections, pool)
+    first, second = connections
+    first.available = False
+    assert invoker.available
+    assert invoker._select_client() is second
+    first.available = True
+    assert invoker._select_client() is first
+    await invoker.aclose()
+    assert not invoker.available
+    assert first.closed
+    assert second.closed

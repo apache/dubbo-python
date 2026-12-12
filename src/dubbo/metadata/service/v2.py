@@ -59,6 +59,8 @@ class MetadataServiceV2Server(MetadataServiceV2Servicer):
 async def read_metadata_info(invoke: Invoke, revision: str) -> MetadataInfo:
     """Return the metadata at ``revision`` of the MetadataServiceV2 that ``invoke`` calls."""
     message = await proxy(MetadataServiceV2, invoke).get_metadata_info(MetadataRequest(revision=revision))
+    if message.version and message.version != revision:
+        raise ValueError("the metadata belongs to another revision")
     services = [
         ServiceInfo(
             name=service.name,

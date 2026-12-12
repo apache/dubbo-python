@@ -51,6 +51,7 @@ class Invocation:
         definition: The method called. A generic call defines it from the
             call: unary, with an argument of any type for each argument given,
             returning any value.
+        content_type: Local Triple media override for this call and all its attempts.
         generic: The mode of a generic call, such as ``"true"``: one made
             without the contract of the service, its arguments and result
             plain data, such as dicts and lists, as `dubbo.GenericService`
@@ -63,6 +64,7 @@ class Invocation:
     arguments: tuple[Any, ...] = ()
     attachments: MutableMapping[str, str | bytes] = attrs.field(factory=MultiDict)
     generic: str | None = None
+    content_type: str | None = None
 
 
 @attrs.define(kw_only=True)

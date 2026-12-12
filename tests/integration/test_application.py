@@ -28,11 +28,12 @@ import pytest
 from google.protobuf.wrappers_pb2 import StringValue
 
 import dubbo
-import dubbo.application as application_module
 from dubbo import Dubbo, DubboError, RpcError, Status
 from dubbo.cluster import Router
 from dubbo.config import (
+    ConfigError,
     ConsumerConfig,
+    MethodConfig,
     ProtocolConfig,
     ProviderConfig,
     ReferenceConfig,
@@ -42,7 +43,7 @@ from dubbo.config import (
     TripleConfig,
 )
 from dubbo.extension import extensions
-from dubbo.filter import Filter
+from dubbo.filter import Filter, MethodCallback
 from dubbo.protocol.served import ServedExporter
 from dubbo.rpc.invocation import Result
 
@@ -105,6 +106,24 @@ async def _provider(exported_urls, implementation=None, **options):
 def _client(urls, **settings):
     reference = ReferenceConfig(urls=tuple(str(url) for url in urls), **settings)
     return Dubbo(APP, consumer=ConsumerConfig(references={"com.example.UserService": reference}), env_prefix=None)
+
+
+async def test_a_reference_skips_direct_urls_of_other_protocols(exported_urls):
+    async with _provider(exported_urls) as url:
+        client = _client(["dubbo://127.0.0.1:1", url], protocol="tri")
+        users = client.refer(UserService)
+
+        async with client:
+            assert await users.get_user(StringValue(value="2")) == StringValue(value="user 2")
+
+
+async def test_a_reference_without_a_matching_direct_url_fails_even_without_a_connection_check():
+    client = _client(["dubbo://127.0.0.1:1"], parameters={"protocol": "tri"}, check=False)
+    client.refer(UserService)
+
+    with pytest.raises(ConfigError, match=r"UserService.*protocol.*tri"):
+        async with client:
+            pytest.fail("the only direct URL uses dubbo")
 
 
 async def test_a_reference_calls_the_service_of_its_group_in_another_application(exported_urls):
@@ -349,11 +368,7 @@ async def test_round_robin_configuration_alternates_between_providers(exported_u
 
 
 @pytest.mark.parametrize("delay", [0, 0.05], ids=["at-once", "after-a-lifespan"])
-async def test_a_reference_that_checks_fails_the_start_when_its_provider_refuses_whatever_the_timing(
-    monkeypatch, delay
-):
-    monkeypatch.setattr(application_module, "_CHECK_GRACE", 0.5)
-
+async def test_a_reference_that_checks_fails_the_start_when_its_provider_refuses_whatever_the_timing(delay):
     @asynccontextmanager
     async def lifespan(app):
         await anyio.sleep(delay)
@@ -362,15 +377,20 @@ async def test_a_reference_that_checks_fails_the_start_when_its_provider_refuses
     # Nothing listens on port 1, so every attempt to connect is refused.
     client = Dubbo(
         APP,
-        consumer=ConsumerConfig(references={"com.example.UserService": ReferenceConfig(urls=("tri://127.0.0.1:1",))}),
+        consumer=ConsumerConfig(
+            check_reference_timeout=0.5,
+            references={"com.example.UserService": ReferenceConfig(urls=("tri://127.0.0.1:1",))},
+        ),
         lifespan=lifespan,
         env_prefix=None,
     )
     client.refer(UserService)
 
+    started = anyio.current_time()
     with pytest.raises(RpcError, match=r"no provider of com\.example\.UserService is available"):
         async with client:
             pass
+    assert anyio.current_time() - started == pytest.approx(delay + 0.5)
 
 
 async def test_a_provider_whose_host_answers_no_connection_does_not_hold_up_calls(exported_urls):
@@ -831,3 +851,318 @@ async def test_starting_and_stopping_are_logged_with_the_addresses_served(export
             port = exported_urls[-1].port
 
     assert caplog.messages == [f"Started orders, serving on tri://127.0.0.1:{port}", "Stopped orders"]
+
+
+async def test_local_unary_calls_use_the_two_filter_chains_without_opening_a_socket(isolated_extensions):
+    events = []
+
+    class Observe:
+        def __init__(self, url):
+            self.side = "service" if "service.filter" in url.parameters else "client"
+
+        async def invoke(self, call_next, invocation):
+            events.append(self.side)
+            return await call_next(invocation)
+
+    class Local(UserService):
+        async def get_user(self, id):
+            assert dubbo.incoming().peer is None
+            dubbo.incoming().response_attachments["x-reply"] = dubbo.incoming().attachments["x-name"]
+            return id
+
+    extensions.register(Filter, "observe", Observe)
+    app = Dubbo(APP, provider=ProviderConfig(scope="local", token=True, filters=("observe",)))
+    app.export(Local(), config=ServiceConfig(version="1"))
+    users = app.refer(UserService, config=ReferenceConfig(scope="local", version="1", filters=("observe",)))
+    async with app:
+        assert [(url.protocol, url.port) for url in app.exported_urls] == [("injvm", None)]
+        value = StringValue(value="alice")
+        with dubbo.outgoing({"x-name": "one"}) as outgoing:
+            assert await users.get_user(value) is value
+            assert outgoing.response_attachments["x-reply"] == "one"
+        assert events == ["client", "service"]
+        with pytest.raises(LookupError):
+            dubbo.incoming()
+
+
+async def test_local_calls_are_scoped_by_application_group_and_version():
+    app = Dubbo(APP)
+    app.export(Prefixed("a"), config=ServiceConfig(scope="local", group="red", version="2"))
+    app.export(Prefixed("b"), name="blue", config=ServiceConfig(scope="local", group="blue", version="2"))
+    settings = ReferenceConfig(scope="local", group="blue", version="2")
+    users = app.refer(UserService, config=settings)
+    async with app:
+        assert (await users.get_user(StringValue(value="bob"))).value == "b bob"
+        other = Dubbo(APP, consumer=ConsumerConfig(check_reference_timeout=0))
+        other.refer(UserService, config=settings)
+        with pytest.raises(RpcError, match="no provider"):
+            async with other:
+                pytest.fail("the first application's service leaked")
+
+
+async def test_local_and_remote_exports_share_the_handler_but_local_calls_have_their_own_deadline():
+    app = Dubbo(APP, protocols=_protocols())
+    app.export(Holding("local", anyio.Event(), anyio.Event()), config=ServiceConfig(scope="both"))
+    users = app.refer(UserService, config=ReferenceConfig(scope="local", timeout=0.01))
+    async with app:
+        assert {url.protocol for url in app.exported_urls} == {"tri", "injvm"}
+        with pytest.raises(RpcError) as failure:
+            await users.get_user(StringValue(value="hold"))
+        assert failure.value.status is Status.DEADLINE_EXCEEDED
+        address = next(url for url in app.exported_urls if url.protocol == "tri")
+        client = Dubbo(APP)
+        remote = client.refer(UserService, url=str(address.replace(parameters={})))
+        async with client:
+            assert (await remote.get_user(StringValue(value="alice"))).value == "local alice"
+
+
+async def test_local_reference_rejects_explicit_remote_endpoints():
+    app = Dubbo(APP)
+    app.refer(UserService, config=ReferenceConfig(scope="local", urls=("tri://127.0.0.1:50051",)))
+    with pytest.raises(ConfigError, match="local reference"):
+        async with app:
+            pytest.fail("an ambiguous reference started")
+
+
+async def test_local_generic_calls_use_the_declared_signature_and_concrete_contract():
+    @dubbo.service("local.Counter")
+    class Counter:
+        async def twice(self, value: int) -> int:
+            return value * 2
+
+    app = Dubbo(APP)
+    app.export(Counter(), config=ServiceConfig(scope="local"))
+    counter = app.refer_generic("local.Counter", config=ReferenceConfig(scope="local"))
+    async with app:
+        assert await counter.call("twice", 21) == 42
+        with pytest.raises(RpcError):
+            await counter.call("twice", 21, types=["java.lang.String"])
+
+
+@pytest.mark.parametrize("protocol", ["tri", "dubbo"])
+@pytest.mark.parametrize("scheme", ["basic", "accesskey"])
+async def test_authentication_verifies_every_attempt_before_the_handler(protocol, scheme):
+    calls = []
+
+    class Counting(CartServiceImpl):
+        async def items(self, owner, limit=10):
+            calls.append(owner)
+            return [owner]
+
+    def settings(secret):
+        if scheme == "basic":
+            return {"auth": True, "username": "alice", "password": secret}
+        return {"auth": True, "authenticator": scheme, "access_key_id": "test", "secret_access_key": secret}
+
+    service = ServiceConfig(serialization="hessian2", group="blue", version="1.2", **settings("private-test"))
+    app = Dubbo(APP, protocols={protocol: ProtocolConfig(host="127.0.0.1", port=0)})
+    app.export(Counting(), config=service)
+    async with app:
+        (url,) = app.exported_urls
+        assert "private-test" not in repr(service) + repr(url) + url.render_as_string(hide_secrets=False) + repr(
+            url.attributes
+        )
+        client = Dubbo(APP)
+
+        def cart(name, credentials):
+            return client.refer(
+                CartService,
+                name=name,
+                config=ReferenceConfig(
+                    urls=(str(url.replace(parameters={})),),
+                    group="blue",
+                    version="1.2",
+                    serialization="hessian2",
+                    retries=0,
+                    **credentials,
+                ),
+            )
+
+        valid = cart("valid", settings("private-test"))
+        missing = cart("missing", {})
+        wrong = cart("wrong", settings("wrong-key"))
+        async with client:
+            for denied in (missing, wrong):
+                with pytest.raises(RpcError):
+                    await denied.items("no")
+            assert await valid.items("yes") == ["yes"]
+            assert calls == ["yes"]
+
+
+async def test_incomplete_service_credentials_are_rejected_before_binding():
+    app = Dubbo(APP)
+    app.export(UserServiceImpl(), config=ServiceConfig(auth=True, username="alice"))
+    with pytest.raises(ConfigError, match="basic auth"):
+        async with app:
+            pytest.fail("unsigned service opened")
+
+
+@pytest.mark.parametrize("verbose", [True, False])
+async def test_triple_verbose_logs_only_route_metadata_for_the_configured_listener(verbose, caplog):
+    server = Dubbo(APP, protocols=_protocols(verbose=verbose))
+    server.export(UserServiceImpl())
+    async with server:
+        client = Dubbo(APP)
+        users = client.refer(UserService, url=str(server.exported_urls[0].replace(parameters={})))
+        caplog.set_level("INFO", logger="dubbo.protocol.triple.grpc.server")
+        async with client:
+            with dubbo.outgoing({"authorization": "secret-attachment"}):
+                await users.get_user(StringValue(value="private-body"))
+    assert ("Triple accepted com.example.UserService.getUser" in caplog.text) is verbose
+    assert "secret-attachment" not in caplog.text
+    assert "private-body" not in caplog.text
+
+
+@pytest.mark.parametrize(("bypass", "attempts"), [(True, 1), (False, 3)])
+async def test_mesh_cluster_bypass_avoids_duplicate_retries(bypass, attempts, isolated_extensions):
+    calls = []
+
+    class Busy:
+        def __init__(self, url):
+            pass
+
+        async def invoke(self, call_next, invocation):
+            calls.append(invocation.method)
+            return Result(error=RpcError(Status.UNAVAILABLE, "try again"))
+
+    extensions.register(Filter, "busy", Busy)
+    server = Dubbo(APP, protocols=_protocols())
+    server.export(UserServiceImpl(), config=ServiceConfig(filters=("busy",)))
+    async with server:
+        client = Dubbo(APP)
+        users = client.refer(
+            UserService,
+            url=str(server.exported_urls[0].replace(parameters={})),
+            config=ReferenceConfig(mesh_enable=True, unload_cluster_related=bypass, retries=2),
+        )
+        async with client:
+            with pytest.raises(RpcError):
+                await users.get_user(StringValue(value="7"))
+    assert calls == ["getUser"] * attempts
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_method_callbacks_observe_one_complete_reference_call_across_retries(fails, isolated_extensions, caplog):
+    events = []
+    attempts = []
+
+    class Record:
+        async def notify(self, invocation, result):
+            if result is None:
+                events.append(("before", invocation.method))
+                raise ValueError("private")
+            events.append(("failure", result.error.status) if result.error else ("after", result.value))
+
+    class Unavailable:
+        def __init__(self, url): ...
+
+        async def invoke(self, call_next, invocation):
+            attempts.append(invocation.method)
+            if fails or len(attempts) == 1:
+                return Result(error=RpcError(Status.UNAVAILABLE, "busy"))
+            return await call_next(invocation)
+
+    extensions.register(MethodCallback, "record", Record)
+    extensions.register(Filter, "busy", Unavailable)
+    server = Dubbo(APP, protocols=_protocols(), env_prefix=None)
+    server.export(UserServiceImpl(), config=ServiceConfig(filters=("busy",)))
+    consumer = ConsumerConfig(methods={"getUser": MethodConfig(on_invoke="record", on_throw="record")})
+    settings = ReferenceConfig(retries=1, methods={"getUser": MethodConfig(on_return="record")})
+    client = Dubbo(APP, consumer=consumer, env_prefix=None)
+    async with server:
+        users = client.refer(UserService, url=str(server.exported_urls[0]), config=settings)
+        async with client:
+            if fails:
+                with pytest.raises(RpcError, match="busy"):
+                    await users.get_user(StringValue(value="Alice"))
+                assert events == [("before", "getUser"), ("failure", Status.UNAVAILABLE)]
+            else:
+                reply = await users.get_user(StringValue(value="Alice"))
+                assert events == [("before", "getUser"), ("after", reply)]
+            assert attempts == ["getUser", "getUser"]
+    assert "private" not in caplog.text
+
+
+@pytest.mark.parametrize("mode", ["fail", "force"])
+async def test_local_method_policies_validate_before_fallback_and_retries(mode, isolated_extensions):
+    attempts = []
+
+    class Validate:
+        def __init__(self, url): ...
+
+        async def invoke(self, call_next, invocation):
+            if not invocation.arguments[0]:
+                return Result(error=RpcError(Status.INVALID_ARGUMENT, "empty"))
+            return await call_next(invocation)
+
+    class Fallback:
+        def __init__(self, url): ...
+
+        async def invoke(self, call_next, invocation):
+            failure = await call_next(invocation)
+            return Result(value=f"fallback {failure.error.message}")
+
+    class Busy:
+        def __init__(self, url): ...
+
+        async def invoke(self, call_next, invocation):
+            attempts.append(invocation.arguments)
+            return Result(error=RpcError(Status.UNAVAILABLE, "busy"))
+
+    extensions.register(Filter, "validation", Validate)
+    extensions.register(Filter, "substitute", Fallback)
+    extensions.register(Filter, "busy", Busy)
+    server = Dubbo(APP, protocols=_protocols(), env_prefix=None)
+    server.export(EchoImpl(), config=ServiceConfig(serialization="hessian2", filters=("busy",)))
+    method = MethodConfig(mock=f"{mode}:substitute", validation="validation")
+    async with server:
+        client = Dubbo(APP, env_prefix=None)
+        echo = client.refer(
+            Echo, url=str(server.exported_urls[0]), config=ReferenceConfig(retries=1, methods={"echo": method})
+        )
+        async with client:
+            with pytest.raises(RpcError, match="empty"):
+                await echo.echo("")
+            assert attempts == []
+            value = await echo.echo("ok")
+    assert value == ("fallback busy" if mode == "fail" else "fallback forced fallback")
+    assert attempts == ([("ok",), ("ok",)] if mode == "fail" else [])
+
+
+async def test_reference_cache_respects_tenants_validation_and_reference_isolation(isolated_extensions):
+    attempts = []
+
+    class Count(Echo):
+        async def echo(self, text):
+            attempts.append(text)
+            return str(len(attempts))
+
+    class Validate:
+        def __init__(self, url): ...
+
+        async def invoke(self, call_next, invocation):
+            if invocation.arguments[0] == "bad":
+                return Result(error=RpcError(Status.INVALID_ARGUMENT, "bad input"))
+            return await call_next(invocation)
+
+    extensions.register(Filter, "validate", Validate)
+    server = Dubbo(APP, protocols=_protocols(), env_prefix=None)
+    server.export(Count(), config=ServiceConfig(serialization="hessian2", validation="validate"))
+    client = Dubbo(APP, consumer=ConsumerConfig(cache="lru"), env_prefix=None)
+    async with server:
+        url = str(server.exported_urls[0])
+        assert "validate" not in url
+        a = client.refer(Echo, name="a", url=url)
+        b = client.refer(Echo, name="b", url=url, config=ReferenceConfig(methods={"echo": MethodConfig(cache="false")}))
+        async with client:
+            with pytest.raises(RpcError, match="bad input"):
+                await a.echo("bad")
+            with dubbo.outgoing({"tenant": "one"}):
+                assert await a.echo("x") == "1"
+                assert await a.echo("x") == "1"
+                assert await b.echo("x") == "2"
+                assert await b.echo("x") == "3"
+            with dubbo.outgoing({"tenant": "two"}):
+                assert await a.echo("x") == "4"
+            with dubbo.outgoing({"tenant": "one"}):
+                assert await a.echo("x") == "1"

@@ -27,6 +27,7 @@ from anyio.abc import TaskGroup
 
 from dubbo.constants import FAILBACK_TASKS_KEY, RETRIES_KEY
 from dubbo.exceptions import RemoteError
+from dubbo.protocol.media import IncompatibleMedia
 from dubbo.rpc.definition import RpcType
 from dubbo.rpc.invocation import Invocation, Invoker, Result
 from dubbo.url import URL
@@ -131,7 +132,11 @@ class FailbackCluster(BaseCluster):
         try:
             for _ in range(self._retries):
                 await anyio.sleep(_RETRY_INTERVAL)
-                invokers = self.directory.candidates(invocation)
+                try:
+                    invokers = self.directory.candidates(invocation)
+                except IncompatibleMedia:
+                    # A later refresh may bring back a provider of the requested format.
+                    continue
                 if not invokers:
                     continue
                 last = self._select_another(invokers, invocation, (last,))

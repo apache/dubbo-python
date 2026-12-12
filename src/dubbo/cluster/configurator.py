@@ -25,8 +25,16 @@ from typing import Literal, Self, cast
 
 import attrs
 
-from dubbo.constants import APPLICATION_KEY
+from dubbo.constants import (
+    APPLICATION_KEY,
+    AUTH_KEY,
+    AUTHENTICATOR_KEY,
+    TRI_CONTENT_TYPE_KEY,
+    TRI_HTTP_VERSION_KEY,
+    URL_MERGE_PROCESSOR_KEY,
+)
 from dubbo.extension import Resource
+from dubbo.protocol.media import is_capability
 from dubbo.url import CONFIG_CENTER_URL, URL
 from dubbo.utils.net import match_address, split_address
 
@@ -202,6 +210,16 @@ class Overrides(Resource):
                     for override in overrides
                     if override.applies(url, host)
                     for name, value in override.parameters.items()
+                    if name
+                    not in (
+                        AUTH_KEY,
+                        AUTHENTICATOR_KEY,
+                        URL_MERGE_PROCESSOR_KEY,
+                        TRI_CONTENT_TYPE_KEY,
+                        TRI_HTTP_VERSION_KEY,
+                    )
+                    and not name.endswith("." + TRI_CONTENT_TYPE_KEY)
+                    and not is_capability(name)
                 }
             )
             for url in urls

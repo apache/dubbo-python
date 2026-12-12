@@ -120,3 +120,16 @@ def test_http3_runs_over_tls_alone(parameters) -> None:
 
     with pytest.raises(ValueError, match="HTTP/3 runs over TLS: set ssl-enabled=true"):
         h3_settings(url, server=False)
+
+
+def test_bidirectional_stream_credit_depends_on_which_peer_opened_the_stream():
+    settings = _url(initial_window_size="5000", initial_max_stream_data_bidi_remote="9000")
+    first = h3_settings(settings, server=False).transport
+    assert (first.max_stream_data_bidi_local, first.max_stream_data_bidi_remote) == (5000, 9000)
+    second = h3_settings(
+        settings.update_parameters({"initial-max-stream-data-bidi-local": "2000"}), server=False
+    ).transport
+    assert (second.max_stream_data_bidi_local, second.max_stream_data_bidi_remote) == (2000, 9000)
+    assert second.max_stream_window is None
+    with pytest.raises(ValueError, match="initial-max-stream-data-bidi-local"):
+        h3_settings(_url(initial_max_stream_data_bidi_local="0"), server=False)

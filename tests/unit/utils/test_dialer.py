@@ -49,6 +49,37 @@ async def _until(condition) -> None:
             await anyio.sleep(0.001)
 
 
+async def test_lazy_connection_and_no_background_reconnection_still_allow_demand() -> None:
+    peer = _Peer()
+    dialer = Dialer(peer.connect, parameters={"lazy": "true", "reconnect": "false"})
+    dialer.start()
+    await anyio.sleep(1)
+    assert dialer.lazy
+    assert not dialer.connected
+    assert peer.attempts == 0
+    assert await dialer.connect() == 1
+    assert not dialer.lazy
+    assert dialer.connected
+    dialer.lost()
+    await anyio.sleep(1)
+    assert peer.attempts == 1
+    assert await dialer.connect() == 2
+    await dialer.aclose()
+
+
+@pytest.mark.parametrize("settings", [{"reconnect.interval": "500"}, {"reconnect": "500"}])
+async def test_a_fixed_interval_replaces_the_retry_backoff(settings) -> None:
+    peer = _Peer()
+    dialer = Dialer(peer.connect, parameters=settings)
+    assert await dialer.connect() == 1
+    dialer.lost()
+    await anyio.sleep(0.49)
+    assert peer.attempts == 1
+    await anyio.sleep(0.02)
+    assert peer.attempts == 2
+    await dialer.aclose()
+
+
 async def test_waiters_share_one_attempt_that_outlives_those_that_stop_waiting() -> None:
     peer = _Peer()
     peer.answer = anyio.Event()

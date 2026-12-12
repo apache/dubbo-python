@@ -25,13 +25,16 @@ import attrs
 from multidict import MultiDict
 
 from dubbo.protocol.generic import builtin_methods
+from dubbo.protocol.media import PROTO
 from dubbo.protocol.served import ServedService
 from dubbo.rpc.context import serving
-from dubbo.rpc.definition import Method, Service
+from dubbo.rpc.definition import Method, Service, method_key
 from dubbo.rpc.invocation import Invocation, Invoke, Result
 from dubbo.serialization import JavaSerialization, Serialization
+from dubbo.url import URL
 
-from .messages import GrpcMessages, grpc_messages
+from .formats import messages_for
+from .messages import GrpcMessages, WrappedCodec, grpc_messages, service_messages
 
 __all__ = ["MethodKey", "RequestKey", "ServedMethod", "by_request", "invoke", "served_methods"]
 
@@ -55,6 +58,9 @@ class ServedMethod:
             carry fails the export instead of every call.
         subtype: Content-subtype of the messages, compared with each request's.
         invoke: Serves the calls of the method.
+        formats: Enabled media and their local codecs. None keeps legacy dispatch.
+        media: The format selected for a single request.
+        legacy: The original Wrapper codec for peers spelling Hessian as hessian2.
     """
 
     service: ServedService
@@ -62,10 +68,19 @@ class ServedMethod:
     messages: GrpcMessages
     subtype: bytes
     invoke: Invoke
+    formats: Mapping[str, GrpcMessages] | None = None
+    media: str | None = None
+    legacy: GrpcMessages | None = None
+    overloads: Mapping[tuple[str, ...], "ServedMethod"] | None = None
 
 
 def served_methods(
-    service: ServedService, definition: Service, serialization: Serialization
+    service: ServedService,
+    definition: Service,
+    serialization: Serialization,
+    *,
+    formats: Mapping[str, set[str]] | None = None,
+    url: URL | None = None,
 ) -> dict[MethodKey, ServedMethod]:
     """Return how to serve the methods of ``definition``, by ``service`` in ``serialization``.
 
@@ -78,21 +93,51 @@ def served_methods(
     group, version = service.group.encode(), service.version.encode()
 
     invoke = service.invoker.invoke
-    methods: list[tuple[Method, Invoke]] = [(method, invoke) for method in definition.methods]
+    codecs = service_messages(serialization, definition)
+    methods: list[tuple[Method, Invoke, GrpcMessages]] = [
+        (method, invoke, codecs[method_key(definition, method.name, method)]) for method in definition.methods
+    ]
     if isinstance(serialization, JavaSerialization):
-        methods += builtin_methods(definition, invoke, serialization)
+        # Generic requests are legacy +proto Wrappers. Restrict their targets too,
+        # including calls sent directly to $invoke without consulting discovery.
+        generic = definition
+        if formats:
+            generic = attrs.evolve(definition, methods=tuple(m for m in definition.methods if PROTO in formats[m.name]))
+        if not formats or generic.methods:
+            declared = {method.name for method in definition.methods}
+            methods.extend(
+                (method, serve, grpc_messages(serialization, method))
+                for method, serve in builtin_methods(generic, invoke, serialization)
+                if method.name not in declared
+            )
 
     served: dict[MethodKey, ServedMethod] = {}
-    for method, serve in methods:
-        path = f"/{definition.interface}/{method.name}".encode()
-        messages = grpc_messages(serialization, method)
-        served[path, group, version] = ServedMethod(
+    overloads: dict[str, dict[tuple[str, ...], ServedMethod]] = {}
+    for method, serve, messages in methods:
+        path = f"/{service.path}/{method.name}".encode()
+        selected = None
+        if formats and method.name in formats:
+            assert url is not None
+            selected = {name: messages_for(url, method, name) for name in formats[method.name]}
+        route = ServedMethod(
+            formats=selected,
+            legacy=messages if selected and isinstance(messages.request, WrappedCodec) else None,
             service=service,
             method=method,
             messages=messages,
             subtype=messages.content_subtype.encode("ascii"),
             invoke=serve,
         )
+        if not isinstance(method_key(definition, method.name, method), str):
+            assert isinstance(messages.request, WrappedCodec)
+            candidates = overloads.setdefault(method.name, {})
+            candidates[messages.request.signature] = route
+            route = attrs.evolve(route, overloads=candidates)
+        served[path, group, version] = route
+        if definition.java_interface and service.path in (definition.interface, definition.java_interface):
+            other = definition.java_interface if service.path == definition.interface else definition.interface
+            alias = f"/{other}/{method.name}".encode()
+            served[alias, group, version] = route
 
     return served
 

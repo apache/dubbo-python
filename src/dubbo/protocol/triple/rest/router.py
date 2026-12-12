@@ -105,7 +105,18 @@ class RestRouter:
             shape, for the same group and version, and ``unique`` is true.
     """
 
-    def __init__(self, endpoints: Iterable[RouteEntry], *, unique: bool = True) -> None:
+    def __init__(
+        self,
+        endpoints: Iterable[RouteEntry],
+        *,
+        unique: bool = True,
+        case_sensitive: bool = True,
+        trailing_slash: bool = True,
+        suffix: bool = False,
+    ) -> None:
+        self._case_sensitive = case_sensitive
+        self._trailing_slash = trailing_slash
+        self._suffix = suffix
         # Templates of literal segments only, by their segments; the others are in the tree.
         self._static: dict[tuple[str, ...], list[RouteEntry]] = {}
         self._root = _Node()
@@ -113,6 +124,10 @@ class RestRouter:
         taken: dict[tuple[tuple[str, ...], str, str, str], str] = {}
         for endpoint in endpoints:
             segments = path_segments(endpoint.path)
+            if not case_sensitive:
+                segments = tuple(
+                    (kind, text.casefold() if kind is SegmentKind.LITERAL else text) for kind, text in segments
+                )
             # The template with its variables unnamed: /a/{x} and /a/{y} have the same shape.
             shape = tuple(text if kind is SegmentKind.LITERAL else f"{{{kind.value}}}" for kind, text in segments)
             keys = [(shape, method, endpoint.group, endpoint.version) for method in endpoint.methods]
@@ -142,6 +157,8 @@ class RestRouter:
         """
         # A trailing "/" leaves an empty last segment.
         if segments and not segments[-1]:
+            if len(segments) > 1 and not self._trailing_slash:
+                return None
             segments = segments[:-1]
         # The methods of every endpoint on the path, for a 405 when none takes the request's.
         allowed: set[str] = set()
@@ -162,6 +179,8 @@ class RestRouter:
         path has no endpoint, or those of several services.
         """
         if segments and not segments[-1]:
+            if len(segments) > 1 and not self._trailing_slash:
+                return None
             segments = segments[:-1]
         services = {
             (endpoint.group, endpoint.version) for endpoints, _ in self._candidates(segments) for endpoint in endpoints
@@ -172,10 +191,16 @@ class RestRouter:
 
     def _candidates(self, segments: Sequence[str]) -> Iterator[tuple[list[RouteEntry], list[str]]]:
         """Yield the endpoints whose templates match ``segments``, the most specific first, with the values of their variables."""
-        static = self._static.get(tuple(segments))
+        yield from self._lookup(segments)
+        if self._suffix and segments and segments[-1].lower().endswith(".json") and len(segments[-1]) > 5:
+            yield from self._lookup((*segments[:-1], segments[-1][:-5]))
+
+    def _lookup(self, segments: Sequence[str]) -> Iterator[tuple[list[RouteEntry], list[str]]]:
+        literals = tuple(segments) if self._case_sensitive else tuple(s.casefold() for s in segments)
+        static = self._static.get(literals)
         if static is not None:
             yield static, []
-        yield from _match(self._root, segments, 0, [])
+        yield from _match(self._root, segments, literals, 0, [])
 
     def _insert(self, segments: tuple[tuple[SegmentKind, str], ...], endpoint: RouteEntry) -> None:
         """Add ``endpoint`` to the tree along its template's ``segments``."""
@@ -195,7 +220,7 @@ class RestRouter:
 
 
 def _match(
-    node: _Node, segments: Sequence[str], index: int, values: list[str]
+    node: _Node, segments: Sequence[str], literals: Sequence[str], index: int, values: list[str]
 ) -> Iterator[tuple[list[RouteEntry], list[str]]]:
     """Yield the endpoints whose templates match ``segments`` from ``index``, the most specific first, with their values."""
     # Literal before variable before catch-all; a variable takes no empty segment.
@@ -204,11 +229,11 @@ def _match(
             yield node.endpoints, values
         return
 
-    child = node.literals.get(segments[index])
+    child = node.literals.get(literals[index])
     if child is not None:
-        yield from _match(child, segments, index + 1, values)
+        yield from _match(child, segments, literals, index + 1, values)
     if node.variable is not None and segments[index]:
-        yield from _match(node.variable, segments, index + 1, [*values, segments[index]])
+        yield from _match(node.variable, segments, literals, index + 1, [*values, segments[index]])
     if node.catch_all:
         yield node.catch_all, [*values, "/".join(segments[index:])]
 

@@ -61,8 +61,10 @@ async def test_users_of_the_same_connection_share_one_client_within_an_applicati
         a, b, c = [await zookeeper.get_zookeeper_client(url) for url in (first, second, other)]
         assert a is b
         assert c is not a
+        shorter = first.update_parameters({"timeout": "2000"})
+        assert await zookeeper.get_zookeeper_client(shorter) is not a
 
-    assert recorder.urls == [first, other]
+    assert recorder.urls == [first, other, shorter]
 
 
 @pytest.mark.anyio

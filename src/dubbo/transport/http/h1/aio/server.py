@@ -24,10 +24,14 @@ import anyio
 import h11r
 
 from dubbo.constants import (
+    ACCEPTS_KEY,
     DEFAULT_IDLE_TIMEOUT,
     DEFAULT_MAX_HEADER_LIST_SIZE,
     IDLE_TIMEOUT_KEY,
+    MAX_CHUNK_SIZE_KEY,
     MAX_HEADER_LIST_SIZE_KEY,
+    MAX_HEADER_SIZE_KEY,
+    MAX_INITIAL_LINE_LENGTH_KEY,
 )
 from dubbo.transport.http.h1.base import H1ExchangeHandler
 from dubbo.transport.http.h1.exceptions import H1ConnectionError, H1Error, H1ExchangeError
@@ -83,13 +87,20 @@ class AioH1Connections:
 
     def __init__(self, url: URL, handler: H1ExchangeHandler) -> None:
         self._handler = handler
-        self._max_head_bytes = url.get_parameter(MAX_HEADER_LIST_SIZE_KEY, int, DEFAULT_MAX_HEADER_LIST_SIZE)
+        default = url.get_parameter(MAX_HEADER_LIST_SIZE_KEY, int, DEFAULT_MAX_HEADER_LIST_SIZE)
+        self._max_head_bytes = url.get_parameter(MAX_HEADER_SIZE_KEY, int, default)
+        self._max_line = url.get_parameter(MAX_INITIAL_LINE_LENGTH_KEY, int, None)
+        self._max_chunk = url.get_parameter(MAX_CHUNK_SIZE_KEY, int, None)
+        for key, value in ((MAX_INITIAL_LINE_LENGTH_KEY, self._max_line), (MAX_CHUNK_SIZE_KEY, self._max_chunk)):
+            if value is not None and value <= 0:
+                raise ValueError(f"URL parameter {key!r} must be positive")
         body_timeout = url.get_parameter(_REQUEST_BODY_TIMEOUT_KEY, milliseconds, _DEFAULT_REQUEST_BODY_TIMEOUT)
         if not self._max_head_bytes > 0:
             raise ValueError(f"URL parameter {MAX_HEADER_LIST_SIZE_KEY!r} must be positive")
         self.idle_timeout, self.header_timeout = first_bytes_timeouts(url)
         self.body_timeout = body_timeout or math.inf
 
+        self._accepts = url.get_parameter(ACCEPTS_KEY, int, 0)
         self.closing = False
         # The Alt-Svc field value of each final response that gives none.
         self.alt_svc: bytes | None = None
@@ -99,11 +110,17 @@ class AioH1Connections:
         self._draining: set[AioH1Connection] = set()
         self.handlers: set[asyncio.Task[None]] = set()
 
+    @property
+    def connection_count(self) -> int:
+        """Number of established HTTP/1 connections."""
+        return len(self._connections)
+
     def create_connection(self) -> AioH1Connection:
         """Return the protocol of a new server connection."""
         return AioH1Connection(
             h11r.Role.SERVER,
             max_head_bytes=self._max_head_bytes,
+            max_chunk_size=self._max_chunk,
             on_connected=self._connection_made,
             on_closed=self._connection_closed,
         )
@@ -135,7 +152,7 @@ class AioH1Connections:
             await connection.wait_closed()
 
     def _connection_made(self, connection: AioH1Connection) -> None:
-        if self.closing:
+        if self.closing or (self._accepts and len(self._connections) >= self._accepts):
             connection.abort()
             return
         self._connections[connection] = None
@@ -206,6 +223,11 @@ class AioH1Connections:
             return None
 
         if type(event) is h11r.Request:
+            if self._max_line is not None:
+                size = len(event.method) + len(event.target) + len(b"  HTTP/") + len(event.http_version)
+                if size > self._max_line:
+                    self._refuse(connection, 414)
+                    return None
             return event
         return None
 

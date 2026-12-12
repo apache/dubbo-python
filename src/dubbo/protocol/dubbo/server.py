@@ -25,6 +25,7 @@ import anyio
 import attrs
 
 from dubbo.constants import (
+    ACCEPTS_KEY,
     DEFAULT_MAX_CONCURRENT_CALLS,
     DEFAULT_SHUTWAIT,
     DUBBO_VERSION,
@@ -46,9 +47,9 @@ from dubbo.rpc.context import serving
 from dubbo.rpc.definition import Method, RpcType, Service
 from dubbo.rpc.invocation import Invocation, Invoke, Result
 from dubbo.serialization import JavaSerialization
-from dubbo.transport.listener import abort_handshakes, create_listener, stop_listening
+from dubbo.transport.listener import SharedPort, abort_handshakes, create_listener, stop_listening
 from dubbo.transport.tls import get_ssl_context, ssl_handshake_timeout
-from dubbo.url import URL
+from dubbo.url import SERVICE_PAYLOAD, SHARED_PORT, URL
 from dubbo.utils import release_shield, wait_then_cancel
 from dubbo.utils.converters import milliseconds
 
@@ -76,8 +77,9 @@ _MethodKey = tuple[str, str, str, str]
 @attrs.define(frozen=True, kw_only=True)
 class _Exported:
     service: ServedService
+    payload: int | None
     # The definition and the codec of each method, by name, and what serves its calls.
-    methods: dict[str, tuple[Method, DubboMessages, Invoke]]
+    methods: dict[tuple[str, str], tuple[Method, DubboMessages, Invoke]]
 
 
 @attrs.define(kw_only=True, eq=False)
@@ -163,11 +165,16 @@ class DubboServer(Resource):
 
         self._host = url.host
         self._port = url.port or 0
+        shared = url.attributes.get(SHARED_PORT)
+        self._shared = shared if isinstance(shared, SharedPort) else None
         self.shutwait = url.get_parameter(SHUTWAIT_KEY, milliseconds, DEFAULT_SHUTWAIT)
         self._settings = ConnectionSettings.from_url(url)
         self._ssl_context = get_ssl_context(url, server=True)
         self._ssl_handshake_timeout = ssl_handshake_timeout(url)
         self._call_limit = _max_concurrent_calls(url)
+        self._accepts = url.get_parameter(ACCEPTS_KEY, int, 0)
+        if self._accepts < 0:
+            raise ValueError("accepts must be non-negative")
         self._serialization = serialization
         self._serialization_id = serialization_id
         self._responses = ResponseCodec(serialization)
@@ -208,7 +215,7 @@ class DubboServer(Resource):
         if key in self._services:
             raise ValueError(f"{service.key} is already exported on {self._host}:{self._port}")
 
-        methods: dict[str, tuple[Method, DubboMessages, Invoke]] = {}
+        methods: dict[tuple[str, str], tuple[Method, DubboMessages, Invoke]] = {}
         for method in definition.methods:
             if method.rpc_type is not RpcType.UNARY:
                 raise TypeError(f"Dubbo carries unary calls, but {method.name} is {method.rpc_type.value}")
@@ -218,12 +225,17 @@ class DubboServer(Resource):
                 raise ValueError(
                     f"{interface}.{method.name}({codec.descriptor}) is exported elsewhere with other parameter types"
                 )
-            methods[method.name] = (method, codec, service.invoker.invoke)
+            if (method.name, codec.descriptor) in methods:
+                raise TypeError(f"duplicate Java signature {method.name}({codec.descriptor})")
+            methods[method.name, codec.descriptor] = (method, codec, service.invoker.invoke)
         for method, serve in builtin_methods(definition, service.invoker.invoke, self._serialization):
             codec = DubboMessages(self._responses, interface, service.version, method)
-            methods[method.name] = (method, codec, serve)
+            methods[method.name, codec.descriptor] = (method, codec, serve)
 
-        self._services[key] = _Exported(service=service, methods=methods)
+        payload = service.invoker.url.attributes.get(SERVICE_PAYLOAD)
+        self._services[key] = _Exported(
+            service=service, methods=methods, payload=payload if isinstance(payload, int) else None
+        )
         self._index()
 
     def remove(self, service: ServedService) -> None:
@@ -239,7 +251,12 @@ class DubboServer(Resource):
                 ``max-concurrent-calls`` differs.
         """
         asked = (SERIALIZATION_IDS.get(url.parameters.get(SERIALIZATION_KEY, "")), ConnectionSettings.from_url(url))
-        if (*asked, _max_concurrent_calls(url)) != (self._serialization_id, self._settings, self._call_limit):
+        if (*asked, _max_concurrent_calls(url), url.get_parameter(ACCEPTS_KEY, int, 0)) != (
+            self._serialization_id,
+            self._settings,
+            self._call_limit,
+            self._accepts,
+        ):
             raise ValueError(
                 f"the Dubbo server at {self._host}:{self.address[1]} runs with another serialization or settings"
             )
@@ -251,11 +268,14 @@ class DubboServer(Resource):
 
     async def aclose(self) -> None:
         listener, self._listener = self._listener, None
-        if listener is None:
+        if self._closing or (listener is None and self._shared is None):
             return
 
         self._closing = True
-        stop_listening(listener)
+        if self._shared is not None:
+            self._shared.dubbo = None
+        if listener is not None:
+            stop_listening(listener)
         # Calls that arrive from now on find no service, so that their callers try another provider.
         self._services, self._methods = {}, {}
         try:
@@ -269,13 +289,25 @@ class DubboServer(Resource):
                 connection.abort()
             raise
         finally:
-            abort_handshakes(listener)
-            with release_shield():
-                await listener.wait_closed()
+            if listener is not None:
+                abort_handshakes(listener)
+                with release_shield():
+                    await listener.wait_closed()
 
     async def __aenter__(self) -> Self:
+        if self._shared is not None:
+            if self._shared.address is None:
+                raise ValueError("a shared port requires the asyncio Triple listener")
+            self._address = self._shared.address
+            self._shared.dubbo = self._create_connection
+            return self
         listener, address = await create_listener(
-            self._create_connection, self._host, self._port, self._ssl_context, self._ssl_handshake_timeout
+            self._create_connection,
+            self._host,
+            self._port,
+            self._ssl_context,
+            self._ssl_handshake_timeout,
+            keep_alive=self._settings.keep_alive,
         )
         try:
             await listener.start_serving()
@@ -290,8 +322,8 @@ class DubboServer(Resource):
     def _index(self) -> None:
         methods: dict[_MethodKey, DubboMessages] = {}
         for (_, _, version), exported in self._services.items():
-            for name, (_, codec, _) in exported.methods.items():
-                methods.setdefault((exported.service.interface, version, name, codec.descriptor), codec)
+            for (name, descriptor), (_, codec, _) in exported.methods.items():
+                methods.setdefault((exported.service.interface, version, name, descriptor), codec)
         self._methods = methods
 
     def _create_connection(self) -> DubboConnection:
@@ -304,18 +336,23 @@ class DubboServer(Resource):
             heartbeat=None,
             idle_timeout=self._settings.idle_timeout,
             max_body=self._settings.max_body,
+            buffer_size=self._settings.buffer,
             pause_reading=True,
         )
 
     def _connected(self, connection: DubboConnection) -> None:
         # The listener may have accepted a connection just before it closed, whose protocol is made only after.
-        if self._closing:
+        if self._closing or (self._accepts and len(self._connections) >= self._accepts):
             connection.close()
         else:
             self._connections.add(connection)
+            if self._shared is not None:
+                self._shared.dubbo_connections = len(self._connections)
 
     def _connection_closed(self, connection: DubboConnection) -> None:
         self._connections.discard(connection)
+        if self._shared is not None:
+            self._shared.dubbo_connections = len(self._connections)
         # No one waits for the answers of a caller that left, so its running calls end and free their places.
         for call in tuple(self._calls):
             if call.connection is connection and call.scope is not None:
@@ -399,9 +436,11 @@ class DubboServer(Resource):
         exported = self._services.get((path, group, head.version))
         if exported is None or exported.service.interface != head.interface:
             raise _NotFound(f"no exported service matches {path} (group {group!r}, version {head.version!r})")
+        if exported.payload is not None and len(body) > exported.payload:
+            raise ValueError(f"request exceeds the service payload limit of {exported.payload} bytes")
         # The codec read the arguments for any group; the method of this group must take them too.
-        method = exported.methods.get(head.method)
-        if method is None or method[1].descriptor != head.descriptor:
+        method = exported.methods.get((head.method, head.descriptor))
+        if method is None:
             raise _NotFound(
                 f"{path} (group {group!r}, version {head.version!r}) has no method {head.method}({head.descriptor})"
             )
@@ -427,7 +466,12 @@ class DubboServer(Resource):
             return
 
         # 3. Answer once the connection takes the response.
-        status, body = call.response = self._respond(request, result)
+        status, body = self._respond(request, result)
+        limit = request.exported.payload
+        if limit is not None and len(body) > limit:
+            status = ResponseStatus.BAD_RESPONSE
+            body = self._responses.encode_message(f"response exceeds the service payload limit of {limit} bytes")
+        call.response = status, body
         await connection.wait_writable()
         self._answer(call, status, body)
 
@@ -467,7 +511,7 @@ class DubboServer(Resource):
     async def _outcome(self, connection: DubboConnection, request: _Request) -> Result | Exception:
         """Return the result of running the method ``request`` names, or the exception it raised instead."""
         try:
-            method, _, invoke = request.exported.methods[request.head.method]
+            method, _, invoke = request.exported.methods[request.head.method, request.head.descriptor]
             attachments = to_attachments(request.attachments)
             invocation = Invocation(
                 interface=request.head.interface,
@@ -502,7 +546,7 @@ class DubboServer(Resource):
             if result.error is not None:
                 exception = java_exception(self._serialization, result.error)
                 return ResponseStatus.OK, self._responses.encode_exception(exception, attachments)
-            _, codec, _ = request.exported.methods[request.head.method]
+            _, codec, _ = request.exported.methods[request.head.method, request.head.descriptor]
             return ResponseStatus.OK, codec.encode_value(result.value, attachments)
         except (TypeError, ValueError) as encode_error:
             head = request.head

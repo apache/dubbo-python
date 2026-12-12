@@ -27,6 +27,7 @@ from multidict import MultiDict
 
 from dubbo.compression import Compressor
 from dubbo.exceptions import EndOfStream, RpcError, Status
+from dubbo.protocol.media import WRAPPERS, parse_media
 from dubbo.rpc.definition import Method, RpcType
 from dubbo.rpc.invocation import Invocation, Result
 from dubbo.rpc.stream import BidiStream, ClientStream, ServerStream
@@ -71,7 +72,10 @@ class GrpcMethod:
         headers: Headers,
         messages: GrpcMessages,
         settings: TripleSettings,
+        *,
+        expected: str | None = None,
     ) -> None:
+        self._expected = expected
         self.rpc_type = method.rpc_type
         self._headers = headers
         self._pseudo_count = sum(1 for name, _ in headers if name.startswith(b":"))
@@ -99,7 +103,11 @@ class GrpcMethod:
         deadline = now + remaining
         try:
             headers = self._request_headers(invocation.attachments, remaining)
-            data = frame(self._request.encode(invocation.arguments), self._settings.compressor)
+            data = frame(
+                self._request.encode(invocation.arguments),
+                self._settings.compressor,
+                max_size=self._settings.max_send_message_size,
+            )
         except (TypeError, ValueError) as error:
             return Result(error=RpcError(Status.INTERNAL, str(error)))
         except RpcError as error:
@@ -111,7 +119,9 @@ class GrpcMethod:
             async with stream:
                 await _send(stream, data, end_stream=True)
                 try:
-                    compressor, thrown = await _receive_headers(stream, client, self._settings, attachments)
+                    compressor, thrown = await _receive_headers(
+                        stream, client, self._settings, attachments, self._expected
+                    )
                 except _TrailersOnly:
                     raise RpcError(Status.UNIMPLEMENTED, "the response has no message") from None
 
@@ -154,7 +164,11 @@ class GrpcMethod:
             )
             request = None
             if self.rpc_type is RpcType.SERVER_STREAM:
-                request = frame(self._request.encode(invocation.arguments), self._settings.compressor)
+                request = frame(
+                    self._request.encode(invocation.arguments),
+                    self._settings.compressor,
+                    max_size=self._settings.max_send_message_size,
+                )
         except (TypeError, ValueError) as error:
             return Result(error=RpcError(Status.INTERNAL, str(error)))
         except RpcError as error:
@@ -181,7 +195,16 @@ class GrpcMethod:
                 raise
 
         single = self.rpc_type is RpcType.CLIENT_STREAM
-        call = GrpcClientStream(stream, client, self._request, self._response, self._settings, on_exit, single=single)
+        call = GrpcClientStream(
+            stream,
+            client,
+            self._request,
+            self._response,
+            self._settings,
+            on_exit,
+            single=single,
+            expected=self._expected,
+        )
         return Result(value=call)
 
     def _request_headers(self, attachments: Mapping[str, str | bytes], remaining: float) -> Headers:
@@ -229,7 +252,9 @@ class GrpcClientStream(BidiStream[Any, Any], ClientStream[Any, Any], ServerStrea
         on_exit: Callable[[], None],
         *,
         single: bool = False,
+        expected: str | None = None,
     ) -> None:
+        self._expected = expected
         self._stream = stream
         self._client = client
         self._single = single
@@ -255,7 +280,11 @@ class GrpcClientStream(BidiStream[Any, Any], ClientStream[Any, Any], ServerStrea
         if self._error is not None:
             raise to_rpc_error(self._error)
 
-        data = frame(self._request_codec.encode((message,)), self._settings.compressor)
+        data = frame(
+            self._request_codec.encode((message,)),
+            self._settings.compressor,
+            max_size=self._settings.max_send_message_size,
+        )
         try:
             await self._stream.send_data(data)
         except RESET_ERRORS:
@@ -340,7 +369,7 @@ class GrpcClientStream(BidiStream[Any, Any], ClientStream[Any, Any], ServerStrea
             if not self._headers_received:
                 self._headers_received = True
                 self._compressor, _ = await _receive_headers(
-                    self._stream, self._client, self._settings, self._response_attachments
+                    self._stream, self._client, self._settings, self._response_attachments, self._expected
                 )
 
             max_size = self._settings.max_message_size
@@ -375,7 +404,11 @@ async def _send(stream: HttpClientStream, data: bytes, *, end_stream: bool = Fal
 
 
 async def _receive_headers(
-    stream: HttpClientStream, client: "TripleClient", settings: TripleSettings, attachments: MultiDict[str | bytes]
+    stream: HttpClientStream,
+    client: "TripleClient",
+    settings: TripleSettings,
+    attachments: MultiDict[str | bytes],
+    expected: str | None = None,
 ) -> tuple[Compressor | None, bool]:
     """Receive the response headers, adding their attachments; return the compressor they name and whether the message is a thrown exception.
 
@@ -399,15 +432,23 @@ async def _receive_headers(
             client.alt_svc(alt_svc)
 
     # The grpc-status of a gRPC response decides the call; the HTTP status counts only when there is none.
-    if GrpcHeader.STATUS in fields and content_subtype(fields.get(HttpHeader.CONTENT_TYPE)) is not None:
+    actual = fields.get(HttpHeader.CONTENT_TYPE)
+    media = parse_media(actual.decode("latin1")) if actual and expected else None
+    if GrpcHeader.STATUS in fields and (content_subtype(actual) is not None or media in WRAPPERS):
         error = trailer_error(fields)
         if error is not None:
             raise error
+        if expected is not None and media != expected:
+            raise RpcError(Status.DATA_LOSS, "unexpected Triple response Content-Type")
         raise _TrailersOnly
 
-    error = response_error(fields)
-    if error is not None:
-        raise error
+    if expected is not None and fields.get(HttpHeader.STATUS) == b"200":
+        if media != expected:
+            raise RpcError(Status.DATA_LOSS, "unexpected Triple response Content-Type")
+    else:
+        error = response_error(fields)
+        if error is not None:
+            raise error
 
     thrown = fields.get(TripleHeader.EXCEPTION_CODE, b"0") != b"0"
     try:

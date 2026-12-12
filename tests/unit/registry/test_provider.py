@@ -24,7 +24,7 @@ import anyio
 import pytest
 from anyio.lowlevel import checkpoint
 
-from dubbo.config import ApplicationConfig, DubboConfig, ShutdownConfig
+from dubbo.config import ApplicationConfig, DubboConfig, ProtocolConfig, ShutdownConfig
 from dubbo.extension import ApplicationScope, extensions
 from dubbo.protocol.exported import ExportedService
 from dubbo.registry import InterfaceRegistry, provider
@@ -210,6 +210,43 @@ configs:
     assert removed == registered
 
 
+@pytest.mark.parametrize(
+    ("accepts", "expected"),
+    [("tri", ["tri"]), ("-tri", ["dubbo"]), ("tri,-tri", ["tri"]), ("rest", []), ("-rest", ["tri", "dubbo"])],
+)
+async def test_a_registry_accepts_only_selected_protocols_of_services_that_register(
+    isolated_extensions, accepts, expected
+):
+    registered, removed = [], []
+    extensions.register(InterfaceRegistry, "recording", lambda url: _Registry(url, registered, removed))
+    config = DubboConfig(application=ApplicationConfig(name="demo"), shutdown=ShutdownConfig(unregister_wait=0))
+    definition = Service(interface="greeter", methods=[Method(name="Greet", request=(), response=None)])
+
+    async with ApplicationScope() as scope:
+        attributes = {APPLICATION_SCOPE: scope}
+        registry = URL.parse(f"recording://registry?register-mode=interface&accepts={accepts}").replace(
+            attributes=attributes
+        )
+        services = [
+            ExportedService(
+                name="greeter",
+                interface="greeter",
+                definition=definition,
+                url=URL.parse(f"{protocol}://host:{port}/greeter?application=demo{options}").replace(
+                    attributes=attributes
+                ),
+                reconfigure=lambda changes: None,
+                registries=[registry],
+            )
+            for protocol, port, options in [("tri", 1, ""), ("dubbo", 2, ""), ("tri", 3, "&register=false")]
+        ]
+
+        async with register_services(config, services, scope):
+            assert [url.protocol for url in registered] == expected
+
+    assert removed == registered
+
+
 @pytest.mark.parametrize("simplified", ["false", "true"])
 async def test_a_registry_publishes_the_parameters_of_a_service_its_extra_keys_name(isolated_extensions, simplified):
     registered, removed = [], []
@@ -368,7 +405,8 @@ async def test_what_the_registrations_point_to_closes_after_they_leave(monkeypat
     events: list[str] = []
 
     class Metadata:
-        def __init__(self, urls, stack) -> None:
+        def __init__(self, urls, stack, *, only_v2) -> None:
+            assert not only_v2
             self.urls = ()
             self._stack = stack
 
@@ -442,7 +480,11 @@ async def test_registering_and_reregistering_on_a_rule_change_leaves_nothing_reg
     memory_zookeeper, config_store, cancel_at_every_step, mode
 ) -> None:
     ensemble = memory_zookeeper
-    config = DubboConfig(application=ApplicationConfig(name="demo"), shutdown=ShutdownConfig(unregister_wait=0))
+    config = DubboConfig(
+        application=ApplicationConfig(name="demo"),
+        protocols={"tri": ProtocolConfig(host="127.0.0.1", port=0)},
+        shutdown=ShutdownConfig(unregister_wait=0),
+    )
     definition = Service(interface="greeter", methods=[Method(name="Greet", request=(), response=None)])
     rules = _RULES.format
 

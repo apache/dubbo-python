@@ -31,19 +31,22 @@ import anyio
 import attrs
 
 from dubbo.constants import (
+    BUFFER_KEY,
     CONNECT_TIMEOUT_KEY,
     DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_HEARTBEAT,
     DEFAULT_PAYLOAD,
+    DUBBO_MAGIC,
     HEARTBEAT_KEY,
     HEARTBEAT_TIMEOUT_KEY,
+    KEEP_ALIVE_KEY,
     PAYLOAD_KEY,
 )
 from dubbo.serialization import JavaSerialization
 from dubbo.transport.tls import TLS_KEYS
-from dubbo.url import SSL_CONTEXT, URL
+from dubbo.url import SSL_CONTEXT, TLS_KEY_PASSWORD, URL
 from dubbo.utils import close_then_abort
-from dubbo.utils.converters import milliseconds
+from dubbo.utils.converters import boolean, milliseconds
 from dubbo.utils.net import READ_BUFFER_SIZE, format_address, read_buffer
 
 __all__ = [
@@ -58,7 +61,6 @@ __all__ = [
 
 _logger = logging.getLogger(__name__)
 
-_MAGIC = 0xDABB
 # Magic, flags with the serialization id, status, request id and body length.
 _HEADER = struct.Struct(">HBBqI")
 FLAG_REQUEST = 0x80
@@ -102,6 +104,8 @@ class ConnectionSettings:
     idle_timeout: float
     max_body: int
     tls: tuple[Any, ...]
+    keep_alive: bool | None = None
+    buffer: int = READ_BUFFER_SIZE
 
     @classmethod
     def from_url(cls, url: URL) -> Self:
@@ -115,18 +119,27 @@ class ConnectionSettings:
         heartbeat = url.get_parameter(HEARTBEAT_KEY, milliseconds, DEFAULT_HEARTBEAT)
         idle_timeout = url.get_parameter(HEARTBEAT_TIMEOUT_KEY, milliseconds, 3 * heartbeat)
         max_body = url.get_parameter(PAYLOAD_KEY, int, DEFAULT_PAYLOAD)
+        buffer = url.get_parameter(BUFFER_KEY, int, READ_BUFFER_SIZE)
+        if buffer <= 0:
+            raise ValueError("buffer must be positive")
         if connect_timeout <= 0 or heartbeat <= 0 or max_body <= 0:
             raise ValueError(f"{CONNECT_TIMEOUT_KEY}, {HEARTBEAT_KEY} and {PAYLOAD_KEY} must be positive")
         if idle_timeout < 2 * heartbeat:
             raise ValueError(f"{HEARTBEAT_TIMEOUT_KEY} must be at least two heartbeats")
 
-        tls = (*(url.parameters.get(key) for key in TLS_KEYS), url.attributes.get(SSL_CONTEXT))
+        tls = (
+            *(url.parameters.get(key) for key in TLS_KEYS),
+            url.attributes.get(SSL_CONTEXT),
+            url.attributes.get(TLS_KEY_PASSWORD),
+        )
         return cls(
             connect_timeout=connect_timeout,
             heartbeat=heartbeat,
             idle_timeout=idle_timeout,
             max_body=max_body,
             tls=tls,
+            keep_alive=url.get_parameter(KEEP_ALIVE_KEY, boolean, None),
+            buffer=min(buffer, READ_BUFFER_SIZE),
         )
 
 
@@ -200,8 +213,10 @@ class DubboConnection(asyncio.BufferedProtocol):
         idle_timeout: float,
         max_body: int,
         pause_reading: bool = False,
+        buffer_size: int = READ_BUFFER_SIZE,
     ) -> None:
         self.max_body = max_body
+        self._buffer_size = buffer_size
         self.peer: str | None = None
         # Set when the provider says it stops serving; a consumer then calls others.
         self.readonly = False
@@ -246,7 +261,7 @@ class DubboConnection(asyncio.BufferedProtocol):
 
         if serialization_id is None:
             serialization_id = self._serialization_id
-        header = _HEADER.pack(_MAGIC, flags | serialization_id, status, request_id, len(body))
+        header = _HEADER.pack(DUBBO_MAGIC, flags | serialization_id, status, request_id, len(body))
         self._transport.write(header + body)
         self._last_write = self._loop.time()
 
@@ -289,13 +304,13 @@ class DubboConnection(asyncio.BufferedProtocol):
     def get_buffer(self, sizehint: int) -> memoryview:
         # Without unread bytes, the connection reads into the thread's buffer and keeps none of its own.
         if self._buffer is None:
-            self._view = read_buffer()
+            self._view = read_buffer()[: self._buffer_size]
             self._start = self._end = 0
             return self._view
 
-        if len(self._buffer) - self._end < READ_BUFFER_SIZE:
+        if len(self._buffer) - self._end < self._buffer_size:
             self._make_room(self._buffer)
-        return self._view[self._end :]
+        return self._view[self._end : self._end + self._buffer_size]
 
     def buffer_updated(self, nbytes: int) -> None:
         self._end += nbytes
@@ -311,7 +326,7 @@ class DubboConnection(asyncio.BufferedProtocol):
             if self._end - self._start < header_size:
                 break
             magic, flags, status, request_id, length = _HEADER.unpack_from(view, self._start)
-            if magic != _MAGIC:
+            if magic != DUBBO_MAGIC:
                 _logger.debug("Received bytes from %s that are not Dubbo; the connection closes", self.peer)
                 self.close()
                 return
@@ -355,7 +370,7 @@ class DubboConnection(asyncio.BufferedProtocol):
             # A frame partly received into the thread's buffer moves to one of the connection's own before others
             # read into it.
             unread = self._end - self._start
-            buffer = bytearray(unread + READ_BUFFER_SIZE)
+            buffer = bytearray(unread + self._buffer_size)
             buffer[:unread] = view[self._start : self._end]
             self._buffer, self._view = buffer, memoryview(buffer)
             self._start, self._end = 0, unread
@@ -424,8 +439,8 @@ class DubboConnection(asyncio.BufferedProtocol):
         """
         unread = self._end - self._start
         size = len(current)
-        if unread + READ_BUFFER_SIZE > size:
-            size = max(unread + READ_BUFFER_SIZE, min(2 * size, self._frame_size + READ_BUFFER_SIZE))
+        if unread + self._buffer_size > size:
+            size = max(unread + self._buffer_size, min(2 * size, self._frame_size + self._buffer_size))
         if size > len(current):
             buffer = bytearray(size)
             buffer[:unread] = self._view[self._start : self._end]

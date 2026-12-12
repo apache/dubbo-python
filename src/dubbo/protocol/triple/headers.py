@@ -43,6 +43,8 @@ _EDGE_SPACES = re.compile(r"^ +| +$")
 class TripleHeader(bytes, enum.Enum):
     """Fields of Triple beyond gRPC: the service called, the caller, and an exception a response holds."""
 
+    SERVICE_TIMEOUT = b"tri-service-timeout"
+    PROTOCOL_VERSION = b"tri-protocol-version"
     SERVICE_GROUP = b"tri-service-group"
     SERVICE_VERSION = b"tri-service-version"
     CONSUMER_APPLICATION = b"tri-consumer-appname"

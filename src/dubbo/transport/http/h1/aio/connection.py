@@ -52,9 +52,11 @@ class AioH1Connection(asyncio.BufferedProtocol):
         role: h11r.Role,
         *,
         max_head_bytes: int,
+        max_chunk_size: int | None = None,
         on_connected: Callable[["AioH1Connection"], None] | None = None,
         on_closed: Callable[["AioH1Connection"], None],
     ) -> None:
+        self._max_chunk_size = max_chunk_size
         self.engine = h11r.Connection(role, max_head_bytes=max_head_bytes)
         self.peer: str | None = None
         self.tls = False
@@ -366,7 +368,7 @@ class AioH1Connection(asyncio.BufferedProtocol):
             self._on_connected(self)
 
     def get_buffer(self, sizehint: int) -> memoryview:
-        return read_buffer()
+        return read_buffer()[: self._max_chunk_size]
 
     def buffer_updated(self, nbytes: int) -> None:
         # The buffer is the thread's: what is kept of it is copied before this returns.

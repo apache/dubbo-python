@@ -24,7 +24,7 @@ from dubbo.exceptions import RpcError, Status
 from dubbo.url import URL
 
 from .context import incoming
-from .definition import Handler, Service, arity, check_handler
+from .definition import DispatchKey, Handler, Service, arity, check_handler, method_key
 from .invocation import Invocation, Invoker, Result
 
 __all__ = ["ServiceInvoker"]
@@ -45,8 +45,7 @@ class ServiceInvoker(Invoker):
 
     url: URL
     service: Service
-    # The handler of each method and how many arguments it takes, by method name.
-    _calls: dict[str, tuple[Handler, int]] = attrs.field(init=False, eq=False, repr=False)
+    _calls: dict[DispatchKey, tuple[Handler, int]] = attrs.field(init=False, eq=False, repr=False)
 
     def __attrs_post_init__(self) -> None:
         calls = {}
@@ -55,7 +54,7 @@ class ServiceInvoker(Invoker):
             if method.handler is None:
                 raise TypeError(f"{where} is missing")
             check_handler(method, method.handler, where)
-            calls[method.name] = (method.handler, arity(method))
+            calls[method_key(self.service, method.name, method)] = (method.handler, arity(method))
 
         object.__setattr__(self, "_calls", calls)
 
@@ -70,7 +69,7 @@ class ServiceInvoker(Invoker):
 
     async def invoke(self, invocation: Invocation) -> Result:
         try:
-            handler, count = self._calls[invocation.method]
+            handler, count = self._calls[method_key(self.service, invocation.method, invocation.definition)]
         except KeyError:
             error = RpcError(Status.UNIMPLEMENTED, f"{self.service.interface} has no method {invocation.method!r}")
             return Result(error=error)

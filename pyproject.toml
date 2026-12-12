@@ -111,6 +111,7 @@ failfast = "dubbo.cluster.failfast:FailfastCluster"
 failover = "dubbo.cluster.failover:FailoverCluster"
 failsafe = "dubbo.cluster.failsafe:FailsafeCluster"
 forking = "dubbo.cluster.forking:ForkingCluster"
+mergeable = "dubbo.cluster.mergeable:MergeableCluster"
 zone-aware = "dubbo.cluster.zoneaware:ZoneAwareCluster"
 
 [project.entry-points."apache_dubbo.loadbalance"]

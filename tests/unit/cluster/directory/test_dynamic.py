@@ -84,6 +84,46 @@ async def test_a_provider_that_cannot_be_called_is_left_out_of_the_others(error)
             assert [invoker.url for invoker in directory.candidates(CALL)] == [fit]
 
 
+async def test_a_failed_provider_does_not_log_its_credentials_or_the_error_payload(caplog):
+    provider = URL.parse("tri://user:private-password@a:1/test.Greeter?token=private-token")
+
+    async def refer(url):
+        raise OSError("private-payload")
+
+    async with DynamicDirectory(lambda: _fixed([provider]), refer, "test.Greeter") as directory:
+        assert not directory.available
+    assert "tri://a:1" in caplog.text
+    assert "private-" not in caplog.text
+
+
+async def test_a_directory_forgets_a_rejection_when_the_provider_leaves():
+    remove = anyio.Event()
+    removed = anyio.Event()
+
+    async def snapshots():
+        yield [URL.parse("tri://a:1/test.Greeter")]
+        await remove.wait()
+        yield []
+        removed.set()
+        await anyio.sleep_forever()
+
+    @asynccontextmanager
+    async def changing():
+        yield snapshots()
+
+    async def refer(url):
+        raise TypeError("Greet needs a protobuf message")
+
+    with anyio.fail_after(5):
+        async with DynamicDirectory(changing, refer, "test.Greeter") as directory:
+            assert directory.rejection == "tri: Greet needs a protobuf message"
+            remove.set()
+            await removed.wait()
+
+            assert directory.rejection is None
+            assert not directory.available
+
+
 async def test_an_unchanged_provider_keeps_its_invoker_whatever_the_protocol_adds_to_its_url():
     first, second = URL.parse("dubbo://a:1/test.Greeter"), URL.parse("dubbo://b:1/test.Greeter")
     snapshots = Latest()

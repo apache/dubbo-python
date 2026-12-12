@@ -1,0 +1,90 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements. See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership. The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License. You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import java.util.HashMap;
+import java.util.Map;
+
+import org.apache.dubbo.common.URL;
+import org.apache.dubbo.config.AbstractConfig;
+import org.apache.dubbo.config.ApplicationConfig;
+import org.apache.dubbo.config.ConsumerConfig;
+import org.apache.dubbo.config.MethodConfig;
+import org.apache.dubbo.config.ProviderConfig;
+import org.apache.dubbo.config.ReferenceConfig;
+import org.apache.dubbo.config.ServiceConfig;
+import org.apache.dubbo.rpc.cluster.support.merger.DefaultProviderURLMergeProcessor;
+
+/** Capture the effective method settings with and without a consumer method timeout. */
+class OrderConfig {
+    private static Map<String, String> defaults(String name, String version, AbstractConfig defaults, AbstractConfig service) {
+        ApplicationConfig app = new ApplicationConfig(name);
+        app.setVersion(version);
+        Map<String, String> parameters = new HashMap<>();
+        AbstractConfig.appendParameters(parameters, app);
+        AbstractConfig.appendParameters(parameters, defaults);
+        AbstractConfig.appendParameters(parameters, service);
+        return parameters;
+    }
+
+    public static void main(String[] args) {
+        ProviderConfig provider = new ProviderConfig();
+        provider.setTimeout(2000);
+        ServiceConfig<Object> orders = new ServiceConfig<>();
+        orders.setGroup("retail");
+        orders.setVersion("1.0");
+        orders.setTimeout(1500);
+        Map<String, String> offered = defaults("orders", "2026.1", provider, orders);
+        MethodConfig read = new MethodConfig();
+        read.setName("getOrder");
+        read.setTimeout(800);
+        AbstractConfig.appendParameters(offered, read, read.getName());
+        URL endpoint = URL.valueOf("tri://127.0.0.1:50051/api.Orders").addParameters(offered);
+        ConsumerConfig consumer = new ConsumerConfig();
+        consumer.setTimeout(1000);
+        ReferenceConfig<Object> reference = new ReferenceConfig<>();
+        reference.setGroup("retail");
+        reference.setVersion("1.0");
+        reference.setTimeout(600);
+        DefaultProviderURLMergeProcessor merger = new DefaultProviderURLMergeProcessor();
+        System.out.println("override,provider_app,service_version,service_timeout,method_timeout,consumer_app,"
+                + "call_version,call_timeout,discovered,direct,create_timeout,get_retries,create_retries");
+        for (Integer override : new Integer[] {250, null}) {
+            Map<String, String> local = defaults("checkout", "2.0", consumer, reference);
+            MethodConfig get = new MethodConfig();
+            get.setName("getOrder");
+            get.setTimeout(override);
+            get.setRetries(1);
+            AbstractConfig.appendParameters(local, get, get.getName());
+            MethodConfig create = new MethodConfig();
+            create.setName("createOrder");
+            create.setRetries(0);
+            AbstractConfig.appendParameters(local, create, create.getName());
+            URL call = merger.mergeUrl(endpoint, local);
+            URL direct = merger.mergeUrl(URL.valueOf("tri://127.0.0.1:50051/api.Orders?timeout=1500"), local);
+            System.out.println(String.join(",",
+                    override == null ? "" : override.toString(),
+                    offered.get("application.version"), offered.get("version"), offered.get("timeout"),
+                    offered.get("getOrder.timeout"), call.getParameter("application.version"),
+                    call.getParameter("version"), call.getParameter("timeout"),
+                    call.getMethodParameter("getOrder", "timeout"), direct.getMethodParameter("getOrder", "timeout"),
+                    call.getMethodParameter("createOrder", "timeout"), call.getMethodParameter("getOrder", "retries"),
+                    call.getMethodParameter("createOrder", "retries")));
+        }
+    }
+}

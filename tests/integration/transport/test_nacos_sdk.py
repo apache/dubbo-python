@@ -65,9 +65,10 @@ async def _until(values: AsyncIterator[Any], expected: Callable[[Any], bool]) ->
 
 
 @pytest.mark.nacos
-async def test_sdk_watches_instances_until_none_are_left(nacos):
+@pytest.mark.parametrize("ephemeral", [True, False])
+async def test_sdk_watches_instances_until_none_are_left(nacos, ephemeral):
     service, group = f"providers:test.Nacos$Inner{uuid.uuid4().hex}::", "dubbo-test"
-    instance = NacosInstance(host="10.9.9.9", port=1234, metadata={"side": "provider"})
+    instance = NacosInstance(host="10.9.9.9", port=1234, metadata={"side": "provider"}, ephemeral=ephemeral)
 
     async with ApplicationScope() as scope:
         client = await get_nacos_naming_client(

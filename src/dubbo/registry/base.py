@@ -33,10 +33,26 @@ __all__ = [
     "InterfaceRegistry",
     "RegistryMode",
     "ServiceInstance",
+    "URLMergeProcessor",
     "get_instance_registry",
     "get_interface_registry",
     "registry_mode",
 ]
+
+
+@extension_point("apache_dubbo.url_merge_processor")
+class URLMergeProcessor(typing.Protocol):
+    """Combine provider parameters and local settings for one reference.
+
+    Implementations receive copies and return the parameters of the call.
+    Discovery supplies only published provider parameters. Direct addresses
+    supply their full query. The framework keeps the endpoint, service
+    identity and authentication settings under their original owners.
+    """
+
+    def merge(self, provider: Mapping[str, str], reference: Mapping[str, str]) -> Mapping[str, str]:
+        """Return the merged parameters before governance rules apply."""
+        ...
 
 
 @extension_point("apache_dubbo.interface_registry")

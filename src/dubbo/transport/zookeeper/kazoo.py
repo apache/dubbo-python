@@ -188,6 +188,34 @@ class KazooZookeeperClient(ZookeeperClient):
             if not deleting.done():
                 deleting.add_done_callback(functools.partial(_log_failed_delete, parent))
 
+    @asynccontextmanager
+    async def keep_persistent(self, path: str, data: bytes = b"") -> AsyncGenerator[None]:
+        parent = posixpath.dirname(path)
+        version: int | None = None
+
+        def create() -> None:
+            nonlocal version
+            with self._path_locked(path):
+                try:
+                    self._wait(self._kazoo.create_async(path, data, makepath=True))
+                except NodeExistsError:
+                    # Even identical bytes must advance the version so the previous keeper leaves this node alone.
+                    version = self._wait(self._kazoo.set_async(path, data)).version
+                else:
+                    version = 0
+
+        def delete() -> None:
+            with self._path_locked(path), contextlib.suppress(NoNodeError, BadVersionError):
+                if version is not None:
+                    self._wait(self._kazoo.delete_async(path, version=version))
+
+        try:
+            await self._run(create, f"register a persistent node in {parent}")
+            yield
+        finally:
+            if not self._closed.is_set():
+                await self._delete_kept(delete, parent)
+
     async def update(self, path: str, change: Callable[[bytes | None], bytes]) -> None:
         def update() -> None:
             while True:

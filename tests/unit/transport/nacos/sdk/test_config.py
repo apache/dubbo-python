@@ -38,6 +38,7 @@ class _Configs:
     content: str | tuple[str, str]
     interference: str | None = None
     published: list[tuple[str, str, str, str]] = attrs.field(factory=list)
+    execute_config_listen_channel: asyncio.Queue[None] = attrs.field(factory=asyncio.Queue)
 
     @property
     def grpc_client_proxy(self):
@@ -110,6 +111,7 @@ async def test_sdk_watch_cancelled_while_adding_its_listener_leaves_none(monkeyp
     class Configs:
         def __init__(self):
             self.grpc_client_proxy = self
+            self.execute_config_listen_channel = asyncio.Queue()
             self.listeners = []
 
         async def start(self):
@@ -248,10 +250,9 @@ class _Store:
 
     def __init__(self):
         self.grpc_client_proxy = self
-        # The task of the SDK that listens for changes starts as the service is made, before the connection.
-        self.listen_task = asyncio.create_task(anyio.sleep_forever())
-        # What wakes that task to send the listeners to the server.
         self.execute_config_listen_channel = asyncio.Queue()
+        self.stopping = False
+        self.listen_task = asyncio.create_task(self._listen())
         self.shut_down = False
         self.content = ""
         self.listeners = []
@@ -268,8 +269,17 @@ class _Store:
         return True
 
     async def shutdown(self):
-        await anyio.sleep(0)
+        self.stopping = True
+        await self.listen_task
         self.shut_down = True
+
+    async def _listen(self):
+        while not self.stopping:
+            try:
+                await self.execute_config_listen_channel.get()
+            except asyncio.CancelledError:
+                return
+            await anyio.sleep(0)
 
     async def get_config(self, param):
         await anyio.sleep(0)
@@ -349,6 +359,27 @@ async def test_sdk_that_is_closed_twice_disconnects_once(store):
     await client.aclose()
 
     assert [service.shut_down for service in store] == [True]
+
+
+async def test_closing_during_a_config_listen_request_disconnects_the_rpc_client(monkeypatch):
+    sending, response = anyio.Event(), anyio.Event()
+
+    class Listening(_Store):
+        async def _listen(self):
+            await self.execute_config_listen_channel.get()
+            sending.set()
+            await response.wait()
+
+        async def shutdown(self):
+            response.set()
+            await super().shutdown()
+
+    service = Listening()
+    monkeypatch.setattr(sdk_config, "NacosConfigService", lambda settings: service)
+    async with SdkNacosConfigClient(URL.parse("nacos://n")) as client, client.watch("d", "g"):
+        await sending.wait()
+
+    assert service.shut_down
 
 
 async def test_sdk_that_is_not_connected_refuses_to_read_write_or_watch(store):

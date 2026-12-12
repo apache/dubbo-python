@@ -28,7 +28,9 @@ from os import PathLike
 from typing import Self, TypeVar, cast
 
 import anyio
+import attrs
 
+from dubbo.cluster import DynamicDirectory
 from dubbo.config import (
     ApplicationConfig,
     ConfigCenterConfig,
@@ -36,6 +38,7 @@ from dubbo.config import (
     ConsumerConfig,
     DubboConfig,
     MetadataReportConfig,
+    MetricsConfig,
     ProtocolConfig,
     ProviderConfig,
     ReferenceConfig,
@@ -43,6 +46,7 @@ from dubbo.config import (
     ServiceConfig,
     ShutdownConfig,
     TLSConfig,
+    TracingConfig,
 )
 from dubbo.config.data import merge
 from dubbo.config.loading import ConfigSource, load_config
@@ -54,9 +58,10 @@ from dubbo.config.urls import (
     service_registries,
     service_urls,
 )
-from dubbo.constants import CHECK_KEY, DEFAULT_CHECK, DEFAULT_GENERIC, DEFAULT_SHUTWAIT
+from dubbo.constants import CHECK_KEY, DEFAULT_CHECK, DEFAULT_GENERIC, DEFAULT_SHUTWAIT, LOCAL_PROTOCOL, PROTOCOL_KEY
 from dubbo.exceptions import RpcError, Status
-from dubbo.extension import ApplicationScope
+from dubbo.extension import ApplicationScope, ExtensionError, extensions
+from dubbo.filter.telemetry import Metric, Span, Telemetry
 from dubbo.protocol import get_protocol
 from dubbo.protocol.exported import export_services
 from dubbo.registry.provider import register_services
@@ -64,7 +69,9 @@ from dubbo.registry.reference import refer
 from dubbo.rpc.client import GenericService, proxy
 from dubbo.rpc.definition import Service, get_definition
 from dubbo.rpc.invocation import Invocation, Invoker, Result
+from dubbo.transport.tls import CertificateProvider
 from dubbo.url import URL
+from dubbo.utils.async_ import map_limited
 from dubbo.utils.converters import boolean
 
 __all__ = ["Dubbo"]
@@ -109,7 +116,8 @@ class Dubbo(anyio.AsyncContextManagerMixin):
     name and those its registries hold, connecting to each in the
     background; enters ``lifespan``; serves each exported service on its
     protocols, ``tri`` on port 50051 when the configuration defines none,
-    and registers it; then waits up to 3 seconds in all for the references
+    and registers it; then waits up to ``consumer.check_reference_timeout``
+    seconds (3 by default) in all for the references
     that check to find a provider. A failure closes what has started and
     raises.
 
@@ -142,9 +150,13 @@ class Dubbo(anyio.AsyncContextManagerMixin):
         registries: Mapping[str, RegistryConfig] | None = None,
         protocols: Mapping[str, ProtocolConfig] | None = None,
         provider: ProviderConfig | None = None,
+        providers: Mapping[str, ProviderConfig] | None = None,
         consumer: ConsumerConfig | None = None,
         config_center: ConfigCenterConfig | None = None,
         metadata_report: MetadataReportConfig | None = None,
+        metrics: MetricsConfig | None = None,
+        tracing: TracingConfig | None = None,
+        metadata_reports: Mapping[str, MetadataReportConfig] | None = None,
         tls: TLSConfig | None = None,
         shutdown: ShutdownConfig | None = None,
         lifespan: Callable[[Self], AbstractAsyncContextManager[object]] | None = None,
@@ -164,9 +176,13 @@ class Dubbo(anyio.AsyncContextManagerMixin):
             "registries": registries,
             "protocols": protocols,
             "provider": provider,
+            "providers": providers,
             "consumer": consumer,
             "config_center": config_center,
             "metadata_report": metadata_report,
+            "metrics": metrics,
+            "tracing": tracing,
+            "metadata_reports": metadata_reports,
             "tls": tls,
             "shutdown": shutdown,
         }
@@ -189,6 +205,8 @@ class Dubbo(anyio.AsyncContextManagerMixin):
         self._configured_references = frozenset(consumer.references if consumer is not None else ())
         # From the moment starting begins until stopping ends.
         self._running = False
+        self._ready = False
+        self._telemetry: Telemetry | None = None
         # Set while the application runs: what makes the calls of each reference.
         self._invokers: dict[str, Invoker] = {}
         # Set while the application runs: the URLs its services are served with.
@@ -206,6 +224,35 @@ class Dubbo(anyio.AsyncContextManagerMixin):
         if self._config is None:
             raise RuntimeError("the configuration is available once the application has started")
         return self._config
+
+    @property
+    def ready(self) -> bool:
+        """Whether startup checks have completed and the application has yet to start stopping."""
+        return self._ready
+
+    @property
+    def running(self) -> bool:
+        """Whether starting, serving or draining, including while readiness is false."""
+        return self._running
+
+    @property
+    def metrics(self) -> tuple[Metric, ...]:
+        """Return an immutable snapshot of this run's counters, empty when disabled."""
+        return () if self._telemetry is None else self._telemetry.snapshot()
+
+    @property
+    def spans(self) -> tuple[Span, ...]:
+        """Return recent sampled spans in completion order."""
+        return () if self._telemetry is None else tuple(self._telemetry.spans)
+
+    @property
+    def dropped_spans(self) -> int:
+        """Number of spans lost to exporter errors or queue saturation in this run."""
+        return 0 if self._telemetry is None else self._telemetry.dropped
+
+    def prometheus(self) -> str:
+        """Return Prometheus text for an existing scrape endpoint, empty if disabled."""
+        return self._telemetry.prometheus() if self._telemetry and self._telemetry.metrics.enabled else ""
 
     @property
     def exported_urls(self) -> tuple[URL, ...]:
@@ -425,12 +472,14 @@ class Dubbo(anyio.AsyncContextManagerMixin):
                     try:
                         await self._start(stack)
                         started = True
+                        self._ready = True
                         self._log_started()
                         yield self
                     except BaseException as error:
                         ended = error
                         raise
                     finally:
+                        self._ready = False
                         if isinstance(ended, anyio.get_cancelled_exc_class()):
                             # A cancellation of the task, as asyncio's, may reach it once; the closing must see it too.
                             forced = True
@@ -485,6 +534,32 @@ class Dubbo(anyio.AsyncContextManagerMixin):
         config = await load_config(self._sources, env_prefix=self._env_prefix, code=self._code, scope=scope)
         # From now on, so that the closing after a failure takes the shutdown budget it configures.
         self._config = config
+        if config.tls is not None and config.tls.cert_provider is not None:
+            provider = config.tls.cert_provider
+            try:
+                certificates = extensions.get(CertificateProvider, provider)()
+            except ExtensionError as error:
+                raise ConfigError(f"cannot load certificate provider {provider!r}") from error
+            material = await stack.enter_async_context(certificates.open(config.tls))
+            if (
+                not isinstance(material, TLSConfig)
+                or material.cert_provider
+                or not any(
+                    (
+                        material.certfile,
+                        material.server_certfile,
+                        material.client_certfile,
+                        material.server_context,
+                        material.client_context,
+                        material.cafile,
+                        material.client_cafile,
+                    )
+                )
+            ):
+                raise ConfigError("a certificate provider must supply concrete TLS settings")
+            config = attrs.evolve(config, tls=material)
+        self._telemetry = Telemetry(config.application.name or "", config.metrics, config.tracing)
+        await stack.enter_async_context(self._telemetry.open(scope))
         services: dict[str, list[URL]] = {}
         for name, service in self._services.items():
             with _configuring("service", name):
@@ -508,19 +583,37 @@ class Dubbo(anyio.AsyncContextManagerMixin):
 
         # References first, to close last, so that services can call them while they stop. Calls are refused
         # before each closes.
-        for name, url in references.items():
+        directories: dict[str, list[DynamicDirectory]] = {name: [] for name in references}
+        limit = config.application.refer_concurrency or 1
+
+        async def open_reference(name: str) -> None:
+            url = references[name]
             with _configuring("reference", name):
-                invoker = await stack.enter_async_context(
-                    refer(
-                        url,
-                        definitions[name],
-                        direct[name],
-                        registries[name],
-                        generic=None if name in self._references else self._generic[name],
-                    )
+                factory = partial(
+                    refer,
+                    url,
+                    definitions[name],
+                    direct[name],
+                    registries[name],
+                    generic=None if name in self._references else self._generic[name],
+                    directories=directories[name],
                 )
+                settings = config.consumer.references.get(name)
+                init = settings.init if settings is not None and settings.init is not None else config.consumer.init
+                if init is False:
+                    invoker = _DeferredReference(
+                        name, url, factory, directories[name], config.consumer.check_reference_timeout
+                    )
+                elif limit > 1 and len(references) > 1:
+                    # The worker ends once the reference is ready. The scope
+                    # both enters and exits its cancel scopes in one task.
+                    invoker = await scope.share((refer, name), factory)
+                else:
+                    invoker = await stack.enter_async_context(factory())
             self._invokers[name] = invoker
             stack.callback(self._invokers.pop, name)
+
+        await map_limited(references.keys(), open_reference, limit)
 
         # Before serving and after stopping to serve, so that the calls of the services find what it opens.
         if self._lifespan is not None:
@@ -530,15 +623,42 @@ class Dubbo(anyio.AsyncContextManagerMixin):
         for name in self._services:
             with _configuring("service", name):
                 registered_with[name] = service_registries(config, name, scope)
-        exported = await stack.enter_async_context(export_services(services, self._services, registered_with, scope))
-        metadata_urls = await stack.enter_async_context(register_services(config, exported, scope))
-        self._exported = (*(service.url for service in exported), *metadata_urls)
+        delays = {}
+        for name in self._services:
+            provider_settings = config.provider.services.get(name)
+            delay = (
+                provider_settings.delay
+                if provider_settings is not None and provider_settings.delay is not None
+                else config.provider_for(name).delay
+            )
+            if delay:
+                delays[name] = delay
+        exported, delayed = await stack.enter_async_context(
+            export_services(
+                services,
+                self._services,
+                registered_with,
+                scope,
+                delays=delays,
+                concurrency=config.application.export_concurrency or 1,
+            )
+        )
+        consumer_registries = list(dict.fromkeys(registry for selected in registries.values() for registry in selected))
+
+        def update_urls(urls: tuple[URL, ...]) -> None:
+            self._exported = urls
+
         stack.callback(setattr, self, "_exported", None)
+        await stack.enter_async_context(
+            register_services(
+                config, exported, scope, consumer_registries=consumer_registries, delayed=delayed, on_export=update_urls
+            )
+        )
         # Stopping tells the callers first, while the services leave the registries and keep serving.
-        for name in {url.protocol for urls in services.values() for url in urls}:
+        for name in {url.protocol for urls in services.values() for url in urls if url.protocol != LOCAL_PROTOCOL}:
             stack.callback((await get_protocol(name, scope)).announce_shutdown)
         # After registering, so that a reference to a service of this application finds it.
-        await _check_references(references, self._invokers)
+        await _check_references(references, self._invokers, directories, config.consumer.check_reference_timeout)
 
     def _refer_settings(self, name: str, url: str | None, config: ReferenceConfig | None) -> None:
         """Have the reference ``name`` take ``config`` and call ``url`` directly, each given for it in code once."""
@@ -577,6 +697,50 @@ class Dubbo(anyio.AsyncContextManagerMixin):
         return DEFAULT_SHUTWAIT if grace is None else grace
 
 
+class _DeferredReference(Invoker):
+    """Open and check one reference on demand, once per successful application lifetime."""
+
+    def __init__(
+        self,
+        name: str,
+        url: URL,
+        factory: Callable[[], AbstractAsyncContextManager[Invoker]],
+        directories: list[DynamicDirectory],
+        timeout: float | None,
+    ) -> None:
+        self._name = name
+        self._url = url
+        self._factory = factory
+        self._directories = directories
+        self._timeout = timeout
+        self._invoker: Invoker | None = None
+
+    @property
+    def url(self) -> URL:
+        return self._url
+
+    async def invoke(self, invocation: Invocation) -> Result:
+        if self._invoker is None:
+            try:
+                self._invoker = await self.url.scope.share((_DeferredReference, self), self._open)
+            except Exception as error:
+                return Result(error=error)
+        return await self._invoker.invoke(invocation)
+
+    async def aclose(self) -> None:
+        # The application scope owns the reference once it opens.
+        self._invoker = None
+
+    @asynccontextmanager
+    async def _open(self) -> AsyncGenerator[Invoker]:
+        self._directories.clear()
+        async with self._factory() as invoker:
+            await _check_references(
+                {self._name: self.url}, {self._name: invoker}, {self._name: self._directories}, self._timeout
+            )
+            yield invoker
+
+
 def _warn_unused(configured: Mapping[str, object], used: Mapping[str, object], where: str, action: str) -> None:
     """Warn of the names ``where`` configures that the application does not ``action``, as a misspelled one."""
     for name in sorted(configured.keys() - used.keys()):
@@ -606,19 +770,28 @@ def _configuring(kind: str, name: str) -> Generator[None]:
         raise ConfigError(f"{kind} {name!r}: {error}") from error
 
 
-async def _check_references(references: Mapping[str, URL], invokers: Mapping[str, Invoker]) -> None:
+async def _check_references(
+    references: Mapping[str, URL],
+    invokers: Mapping[str, Invoker],
+    directories: Mapping[str, list[DynamicDirectory]],
+    timeout: float | None,
+) -> None:
     """Wait a moment for each reference that sets ``check`` to have a provider connected.
 
     Raises:
         RpcError: ``UNAVAILABLE``: some have none.
     """
     pending = [name for name, url in references.items() if url.get_parameter(CHECK_KEY, boolean, DEFAULT_CHECK)]
-    with anyio.move_on_after(_CHECK_GRACE):
+    with anyio.move_on_after(_CHECK_GRACE if timeout is None else timeout):
         while pending := [name for name in pending if not invokers[name].available]:
             await anyio.sleep(_CHECK_INTERVAL)
 
     if pending:
-        raise RpcError(
-            Status.UNAVAILABLE,
-            f"no provider of {', '.join(sorted(pending))} is available; set check to false to start without one",
-        )
+        reasons = []
+        for name in sorted(pending):
+            if protocol := references[name].parameters.get(PROTOCOL_KEY):
+                reasons.append(f"{name} requires protocol {protocol!r}")
+            rejected = {error for directory in directories[name] if (error := directory.rejection)}
+            reasons.extend(f"{name} rejected providers over {error}" for error in sorted(rejected))
+        detail = ". ".join(reasons) or "Set check to false to start without one"
+        raise RpcError(Status.UNAVAILABLE, f"no provider of {', '.join(sorted(pending))} is available. {detail}")

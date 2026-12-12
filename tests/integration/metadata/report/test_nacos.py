@@ -24,6 +24,7 @@ from v2.nacos import ConfigParam
 
 from dubbo.extension import ApplicationScope
 from dubbo.metadata import MetadataInfo
+from dubbo.metadata.definition import ServiceDefinition
 from dubbo.metadata.report.nacos import NacosMetadataReport
 from dubbo.transport.nacos import get_nacos_config_client
 from dubbo.url import APPLICATION_SCOPE, URL
@@ -113,3 +114,19 @@ async def test_applications_that_map_one_new_interface_at_once_are_all_kept(naco
                     tasks.start_soon(report.register_service_app_mapping, interface, app)
 
     assert set(comma_separated(await client.get(interface, "mapping") or "")) == set(apps)
+
+
+async def test_provider_definition_keys_retain_empty_version_and_group(storage):
+    report, client, app, interface = storage
+    key = f"{interface}:::provider:{app}"
+    try:
+        definition = ServiceDefinition(
+            interface=interface, version="", group="", application=app, content='{"methods":[]}'
+        )
+        assert definition.identifier == key
+        await report.publish_service_definition(definition)
+        with anyio.fail_after(10):
+            while await client.get(key, "dubbo") != definition.content:
+                await anyio.sleep(0.1)
+    finally:
+        await client._connected().remove_config(ConfigParam(data_id=key, group="dubbo"))

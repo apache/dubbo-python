@@ -39,6 +39,7 @@ __all__ = [
     "follow",
     "join_shielded",
     "join_shutdown",
+    "map_limited",
     "release_scope",
     "release_shield",
     "wait_then_cancel",
@@ -186,6 +187,32 @@ async def create_background_task_group() -> AsyncGenerator[TaskGroup]:
     raise failure
 
 
+async def map_limited(names: Collection[str], start: Callable[[str], Awaitable[T]], limit: int) -> list[T]:
+    """Start at most ``limit`` operations together and return their results in input order.
+
+    The caller owns any resources opened, including the ones opened before
+    a sibling failed. Keep a single failure's type for startup diagnostics.
+    """
+    if limit <= 1 or len(names) <= 1:
+        return [await start(name) for name in names]
+    pending = iter(enumerate(names))
+    results: dict[int, T] = {}
+
+    async def run() -> None:
+        for index, name in pending:
+            results[index] = await start(name)
+
+    try:
+        async with anyio.create_task_group() as tasks:
+            for _ in range(min(limit, len(names))):
+                tasks.start_soon(run)
+    except ExceptionGroup as errors:
+        if len(errors.exceptions) == 1:
+            raise errors.exceptions[0] from None
+        raise
+    return [results[index] for index in range(len(names))]
+
+
 class Latest(Generic[T]):
     """The latest of the values published in the event loop, which each iteration reads, skipping older ones.
 
@@ -260,13 +287,14 @@ async def follow(
     receive: Callable[[T], Awaitable[None]],
     name: str,
     *,
-    retry_first: bool = False,
+    retry_first: bool | Callable[[Exception], bool] = False,
     task_status: TaskStatus[None] = anyio.TASK_STATUS_IGNORED,
 ) -> None:
     """Hand ``receive`` each value of ``subscribe()`` until cancelled, subscribing again after a delay when it fails or ends.
 
     ``task_status`` starts with the first value. A failure before it is
-    raised, unless ``retry_first``, which starts ``task_status`` and tries
+    raised, unless ``retry_first`` is true or accepts the error,
+    which starts ``task_status`` and tries
     again. Later failures are logged with ``name``, what is followed. A
     failure of ``receive`` counts as one of the subscription.
     """
@@ -283,8 +311,8 @@ async def follow(
                         started = True
                         task_status.started()
             _logger.warning("Following %s ended; subscribing again", name)
-        except Exception:
-            if not started and not retry_first:
+        except Exception as error:
+            if not started and not (retry_first(error) if callable(retry_first) else retry_first):
                 raise
             _logger.warning("Following %s failed; subscribing again", name, exc_info=True)
 

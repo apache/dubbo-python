@@ -17,6 +17,8 @@
 
 """The URLs that the configuration gives each service and reference: those served, called and registered with."""
 
+import os
+import re
 import uuid
 from collections.abc import Collection, Mapping
 from typing import TypeVar
@@ -24,13 +26,45 @@ from typing import TypeVar
 import attrs
 
 from dubbo.constants import (
+    ACCEPTS_KEY,
+    ATTEMPT_FILTER_KEY,
+    AUTH_KEY,
+    AUTHENTICATOR_KEY,
+    BUFFER_KEY,
+    DEFAULT_DUBBO_PORT,
+    DEFAULT_JAVA_SERIALIZATION,
     DEFAULT_PROTOCOL_HOST,
     DEFAULT_SUBSCRIBE,
+    DEFAULT_TRIPLE_PORT,
+    ENABLE_EMPTY_PROTECTION_KEY,
+    EXPORTER_LISTENER_KEY,
+    EXT_PROTOCOL_KEY,
+    FILE_CACHE_KEY,
+    FILE_CACHE_TTL_KEY,
+    INVOKER_LISTENER_KEY,
+    IS_EXTRA_KEY,
+    KEEP_ALIVE_KEY,
+    LOCAL_PROTOCOL,
+    MESH_ENABLE_KEY,
+    PAYLOAD_KEY,
+    PREFER_SERIALIZATION_KEY,
+    PREFERRED_PROTOCOL_KEY,
+    PROVIDED_BY_KEY,
+    REFERENCE_FILTER_KEY,
+    REGISTER_KEY,
+    REGISTER_MODE_KEY,
+    SERIALIZATION_KEY,
+    SERVICE_FILTER_KEY,
     SSL_ENABLED_KEY,
     SUBSCRIBE_KEY,
     TOKEN_KEY,
+    TRI_CONTENT_TYPE_KEY,
+    TRI_CONTENT_TYPES_KEY,
+    TRI_HTTP_VERSION_KEY,
+    UNLOAD_CLUSTER_RELATED_KEY,
 )
 from dubbo.extension import ApplicationScope
+from dubbo.protocol.media import is_capability, media_type
 from dubbo.rpc.definition import Service
 from dubbo.url import (
     ADVERTISED_PORT,
@@ -38,14 +72,31 @@ from dubbo.url import (
     CONFIG_CENTER_URL,
     METADATA_CONSUMER_URL,
     METADATA_REPORT_URL,
+    METHOD_CALLBACKS,
+    METHOD_POLICIES,
+    RPC_CREDENTIALS,
+    SERVICE_PAYLOAD,
+    SHARED_PORT,
     SSL_CONTEXT,
+    TLS_KEY_PASSWORD,
     URL,
+    KeyPassword,
+    RpcCredentials,
 )
-from dubbo.utils.converters import boolean
+from dubbo.utils.converters import boolean, comma_separated, to_milliseconds, to_text
 
 from .exceptions import ConfigError
 from .fields import to_url_parameters
-from .models import DubboConfig, ProtocolConfig, ReferenceConfig, ServiceConfig, TLSConfig
+from .models import (
+    ConsumerConfig,
+    DubboConfig,
+    MethodConfig,
+    ProtocolConfig,
+    ProviderConfig,
+    ReferenceConfig,
+    ServiceConfig,
+    TLSConfig,
+)
 
 __all__ = [
     "direct_urls",
@@ -60,6 +111,111 @@ T = TypeVar("T")
 
 # The settings of a method that only its providers read, which provider URLs carry to consumers.
 _SERVICE_METHOD_FIELDS = ("weight", "deprecated", "executes", "tps", "tps_interval")
+
+
+def _append_names(
+    parameters: dict[str, str], key: str, defaults: tuple[str, ...] | None, local: tuple[str, ...] | None
+) -> None:
+    """Append local extensions to the defaults. An explicit empty tuple clears inheritance."""
+    if defaults and local:
+        parameters[key] = ",".join(dict.fromkeys((*defaults, *local)))
+
+
+def _restrict_media(parameters: dict[str, str], key: str, *layers: tuple[str, ...] | str | None) -> None:
+    allowed: set[str] | None = None
+    for layer in (*layers, parameters.get(key)):
+        if layer is None:
+            continue
+        names = {media_type(item) for item in layer.split(",")} if isinstance(layer, str) else set(layer)
+        allowed = names if allowed is None else allowed.intersection(names)
+    if allowed is not None:
+        if not allowed:
+            raise ConfigError(f"no common Triple content type for {key}")
+        parameters[key] = ",".join(sorted(allowed))
+
+
+def _service_media(
+    parameters: dict[str, str], protocol: ProtocolConfig, provider: ProviderConfig, service: ServiceConfig
+) -> None:
+    _restrict_media(
+        parameters,
+        TRI_CONTENT_TYPES_KEY,
+        protocol.triple.content_types,
+        provider.content_types,
+        service.content_types,
+        *(layer.parameters.get(TRI_CONTENT_TYPES_KEY) for layer in (protocol, provider, service)),
+    )
+    for name in provider.methods.keys() | service.methods.keys():
+        key = f"{name}.{TRI_CONTENT_TYPES_KEY}"
+        methods = [layer.methods[name] for layer in (provider, service) if name in layer.methods]
+        _restrict_media(
+            parameters,
+            key,
+            *(layer.parameters.get(key) for layer in (protocol, provider, service)),
+            *(method.content_types for method in methods),
+            *(method.parameters.get(TRI_CONTENT_TYPES_KEY) for method in methods),
+        )
+
+
+def _request_option(parameters: dict[str, str], key: str, *options: str | None) -> None:
+    """One scope must make a single choice. A more specific scope may replace it."""
+    values = {option for option in options if option is not None}
+    if key == TRI_HTTP_VERSION_KEY:
+        if not values.issubset({"1.1", "2"}):
+            raise ConfigError("Triple HTTP version must be 1.1 or 2")
+    else:
+        values = {media_type(option) for option in values}
+    if len(values) > 1:
+        raise ConfigError(f"conflicting settings for {key}")
+    if values:
+        parameters[key] = values.pop()
+
+
+def _request_media(
+    parameters: dict[str, str], config: DubboConfig, consumer: ConsumerConfig, reference: ReferenceConfig
+) -> None:
+    protocols = [item for name, item in config.protocols.items() if (item.name or name) == "tri"]
+    protocol = protocols[0] if len(protocols) == 1 else config.protocols.get("tri")
+    if protocol is not None:
+        _request_option(
+            parameters,
+            TRI_CONTENT_TYPE_KEY,
+            protocol.triple.content_type,
+            protocol.parameters.get(TRI_CONTENT_TYPE_KEY),
+        )
+        _request_option(
+            parameters,
+            TRI_HTTP_VERSION_KEY,
+            protocol.triple.http_version,
+            protocol.parameters.get(TRI_HTTP_VERSION_KEY),
+        )
+    for layer in (consumer, reference):
+        _request_option(
+            parameters,
+            TRI_CONTENT_TYPE_KEY,
+            layer.content_type,
+            layer.triple.content_type,
+            layer.parameters.get(TRI_CONTENT_TYPE_KEY),
+        )
+        _request_option(
+            parameters,
+            TRI_HTTP_VERSION_KEY,
+            layer.http_version,
+            layer.triple.http_version,
+            layer.parameters.get(TRI_HTTP_VERSION_KEY),
+        )
+        for key, value in layer.parameters.items():
+            if key.endswith("." + TRI_CONTENT_TYPE_KEY):
+                _request_option(parameters, key, value)
+        for name, method in layer.methods.items():
+            key = f"{name}.{TRI_CONTENT_TYPE_KEY}"
+            _request_option(
+                parameters,
+                key,
+                method.content_type,
+                method.parameters.get(TRI_CONTENT_TYPE_KEY),
+                layer.parameters.get(key),
+            )
 
 
 def service_urls(
@@ -82,28 +238,74 @@ def service_urls(
     """
     interface = service.interface
     name = name or interface
-    provider = config.provider
-    configured = provider.services.get(name) or ServiceConfig()
+    provider = config.provider_for(name)
+    configured = config.provider.services.get(name) or ServiceConfig()
     _check_methods(f"service {name!r}", configured.methods, service)
+    if provider.methods:
+        provider = attrs.evolve(provider, methods=_matching_methods(provider.methods, service))
 
     token = uuid.uuid4().hex
+    java_path = configured.use_java_package_as_path
+    if java_path is None:
+        java_path = provider.use_java_package_as_path
     urls = []
-    for protocol_name in _service_protocols(config, name):
-        protocol = config.protocols[protocol_name]
-        parameters = _tls_parameters(config.tls) | to_url_parameters(
-            config.shutdown, protocol, config.application, provider, configured
-        )
+    local_settings = _auth_settings(service, provider, configured) | _policies(provider, configured)
+    exposure = configured.scope or provider.scope
+    if exposure in ("local", "both") and _enabled(config, name):
+        parameters = to_url_parameters(config.shutdown, config.application, provider, configured)
+        _append_names(parameters, SERVICE_FILTER_KEY, provider.filters, configured.filters)
+        _append_names(parameters, EXPORTER_LISTENER_KEY, provider.listeners, configured.listeners)
         urls.append(
             URL(
-                protocol=protocol.name or protocol_name,
-                host=protocol.host or DEFAULT_PROTOCOL_HOST,
-                port=protocol.port,
+                protocol=LOCAL_PROTOCOL,
                 path=interface,
-                parameters=_with_token(parameters, token),
-                attributes=_attributes(config, scope, config.tls and config.tls.server_context)
-                | _advertised_port(config, protocol),
+                parameters={**_with_token(parameters, token), REGISTER_KEY: "false"},
+                attributes={APPLICATION_SCOPE: scope} | local_settings,
             )
         )
+    for protocol_name in _service_protocols(config, name):
+        protocol = config.protocols[protocol_name]
+        scheme = protocol.name or protocol_name
+        default_path = service.java_interface if java_path and scheme == "tri" else None
+        path = (configured.path or default_path or interface).strip("/")
+        prefix = protocol.context_path or provider.context_path
+        tls, credentials = _tls_settings(config.tls, server=True, enabled=protocol.ssl_enabled)
+        parameters = tls | to_url_parameters(config.shutdown, protocol, config.application, provider, configured)
+        if "tri" in (scheme, protocol.ext_protocol):
+            _service_media(parameters, protocol, provider, configured)
+        _append_names(parameters, SERVICE_FILTER_KEY, provider.filters, configured.filters)
+        _append_names(parameters, EXPORTER_LISTENER_KEY, provider.listeners, configured.listeners)
+        url = URL(
+            protocol=scheme,
+            host=protocol.host or DEFAULT_PROTOCOL_HOST,
+            port=protocol.port,
+            path=f"{prefix.strip('/')}/{path}" if prefix else path,
+            parameters=_with_token(parameters, token),
+            attributes=_attributes(config, scope) | local_settings | credentials | _advertised_port(config, protocol),
+        )
+        if configured.payload is not None:
+            url = url.replace(attributes={**url.attributes, SERVICE_PAYLOAD: configured.payload})
+        extra = parameters.get(EXT_PROTOCOL_KEY)
+        if parameters.get(PREFERRED_PROTOCOL_KEY, scheme) not in (scheme, extra):
+            raise ConfigError(f"preferred_protocol must name a protocol served by {protocol_name!r}")
+        if not extra:
+            urls.append(url)
+            continue
+        if {scheme, extra} != {"tri", "dubbo"}:
+            raise ConfigError("ext_protocol needs tri and dubbo on one port")
+        port = protocol.port
+        if port is None:
+            port = DEFAULT_TRIPLE_PORT if scheme == "tri" else DEFAULT_DUBBO_PORT
+        if not parameters.get(PREFER_SERIALIZATION_KEY):
+            parameters = {SERIALIZATION_KEY: DEFAULT_JAVA_SERIALIZATION, **url.parameters}
+        url = url.replace(port=port, parameters=parameters, attributes={**url.attributes, SHARED_PORT: protocol_name})
+        additional = {key: value for key, value in parameters.items() if key != EXT_PROTOCOL_KEY}
+        secondary = url.replace(protocol=extra, parameters={**additional, IS_EXTRA_KEY: "true"})
+        # The Triple server owns the listener and hands Dubbo connections to the other server.
+        triple, binary = (url, secondary) if scheme == "tri" else (secondary, url)
+        if scheme == "tri":
+            binary = binary.replace(parameters={k: v for k, v in binary.parameters.items() if not is_capability(k)})
+        urls.extend((triple, binary))
 
     return urls
 
@@ -111,7 +313,8 @@ def service_urls(
 def internal_service_urls(config: DubboConfig, services: Collection[str], scope: ApplicationScope) -> dict[str, URL]:
     """Return the URL a service of the framework itself, such as the MetadataService, is served with on each protocol.
 
-    The protocols are those that serve the services of the names
+    Unless the application selects a protocol or port for its
+    MetadataService, the protocols are those that serve the services of the names
     ``services`` gives, keyed by protocol name; of
     several of one name, the first is taken. The parameters hold the
     settings of the protocol, of ``application``, ``shutdown`` and ``tls``,
@@ -121,19 +324,61 @@ def internal_service_urls(config: DubboConfig, services: Collection[str], scope:
     """
     urls: dict[str, URL] = {}
     names = dict.fromkeys(name for service in services for name in _service_protocols(config, service))
+    if not services and config.application.register_consumer:
+        names = dict.fromkeys(config.protocols)
+    protocols: dict[str, ProtocolConfig] = {}
     for name in names:
         protocol = config.protocols[name]
-        protocol_name = protocol.name or name
-        if protocol_name in urls:
-            continue
+        protocols.setdefault(protocol.name or name, protocol)
+        if protocol.ext_protocol:
+            port = protocol.port
+            if port is None:
+                port = DEFAULT_TRIPLE_PORT if (protocol.name or name) == "tri" else DEFAULT_DUBBO_PORT
+            protocols.setdefault(protocol.ext_protocol, attrs.evolve(protocol, port=port))
+    application = config.application
+    selected = "tri" if application.only_use_metadata_v2 else application.metadata_service_protocol
+    if not selected and not services:
+        selected = application.protocol or application.parameters.get("application-protocol")
+    if selected and protocols:
+        protocol = protocols.get(selected)
+        if protocol is None:
+            protocol = next(
+                (p for key, p in config.protocols.items() if (p.name or key) == selected),
+                ProtocolConfig(name=selected, host=next(iter(protocols.values())).host),
+            )
+        protocols = {selected: protocol}
+    for protocol_name, protocol in protocols.items():
+        if not services and protocol.port is None:
+            protocol = attrs.evolve(protocol, port=0)
+        tls, credentials = _tls_settings(config.tls, server=True, enabled=protocol.ssl_enabled)
+        parameters = tls | to_url_parameters(config.shutdown, protocol, config.application)
+        owner = next(
+            (
+                name
+                for name in services
+                if any(
+                    (config.protocols[key].name or key) == protocol_name
+                    or config.protocols[key].ext_protocol == protocol_name
+                    for key in _service_protocols(config, name)
+                )
+            ),
+            None,
+        )
+        provider = to_url_parameters(config.provider_for(owner) if owner else config.provider)
+        for key in (ACCEPTS_KEY, BUFFER_KEY, KEEP_ALIVE_KEY, PAYLOAD_KEY):
+            if key in provider:
+                parameters[key] = provider[key]
+        # Internal services use their own message formats.
+        parameters.pop(SERIALIZATION_KEY, None)
+        parameters.pop(PREFER_SERIALIZATION_KEY, None)
         urls[protocol_name] = URL(
             protocol=protocol_name,
             host=protocol.host or DEFAULT_PROTOCOL_HOST,
-            port=protocol.port,
-            parameters=_tls_parameters(config.tls) | to_url_parameters(config.shutdown, protocol, config.application),
+            port=application.metadata_service_port or protocol.port,
+            parameters=parameters,
             attributes={APPLICATION_SCOPE: scope}
-            | _ssl_context(config.tls and config.tls.server_context)
-            | _advertised_port(config, protocol),
+            | credentials
+            | ({} if application.metadata_service_port else _advertised_port(config, protocol)),
         )
 
     return urls
@@ -145,8 +390,8 @@ def service_registries(config: DubboConfig, name: str, scope: ApplicationScope) 
     Registries that neither the service nor the provider selects are all
     those defined; registration skips those that set ``register`` to false.
     """
-    provider = config.provider
-    service = provider.services.get(name) or ServiceConfig()
+    provider = config.provider_for(name)
+    service = config.provider.services.get(name) or ServiceConfig()
 
     names = _first(service.registries, provider.registries, tuple(config.registries))
     return [_registry(config, name, scope) for name in names]
@@ -184,19 +429,48 @@ def reference_url(
     if not generic:
         _check_methods(f"reference {name!r}", reference.methods, service)
 
-    methods = {
-        method_name: attrs.evolve(method, **dict.fromkeys(_SERVICE_METHOD_FIELDS))
-        for method_name, method in reference.methods.items()
-    }
-    parameters = _tls_parameters(config.tls) | to_url_parameters(
+    if consumer.methods:
+        defaults = consumer.methods if generic else _matching_methods(consumer.methods, service)
+        consumer = attrs.evolve(consumer, methods=_consumer_methods(defaults))
+    methods = _consumer_methods(reference.methods)
+    local_settings = _auth_settings(service, consumer, reference) | _policies(consumer, reference)
+    callbacks: dict[str, dict[str, str]] = {}
+    for layer in (consumer.methods, methods):
+        for method, options in layer.items():
+            for event in ("on_invoke", "on_return", "on_throw"):
+                if name := getattr(options, event):
+                    callbacks.setdefault(method, {})[event] = name
+    if callbacks:
+        local_settings[METHOD_CALLBACKS] = callbacks
+    enabled = reference.ssl_enabled if reference.ssl_enabled is not None else consumer.ssl_enabled
+    tls, credentials = _tls_settings(config.tls, server=False, enabled=enabled)
+    parameters = tls | to_url_parameters(
         config.shutdown, config.application, consumer, attrs.evolve(reference, methods=methods)
     )
+    _request_media(parameters, config, consumer, reference)
+    _append_names(parameters, REFERENCE_FILTER_KEY, consumer.filters, reference.filters)
+    _append_names(parameters, ATTEMPT_FILTER_KEY, consumer.attempt_filters, reference.attempt_filters)
+    _append_names(parameters, INVOKER_LISTENER_KEY, consumer.listeners, reference.listeners)
+    if (reference.scope or consumer.scope) == "local":
+        if (
+            reference.urls
+            or reference.registries
+            or reference.protocol
+            or boolean(parameters.get(MESH_ENABLE_KEY, "false"))
+        ):
+            raise ConfigError("a local reference cannot select remote urls, registries or a protocol")
+        return URL(
+            protocol=LOCAL_PROTOCOL,
+            path=interface,
+            parameters=parameters,
+            attributes={APPLICATION_SCOPE: scope} | local_settings,
+        )
     return URL(
         protocol="consumer",
         host=config.application.advertised_host,
         path=interface,
         parameters=parameters,
-        attributes=_attributes(config, scope, config.tls and config.tls.client_context),
+        attributes=_attributes(config, scope) | local_settings | credentials,
     )
 
 
@@ -208,8 +482,30 @@ def direct_urls(config: DubboConfig, reference: URL, *, name: str | None = None)
     it has none.
     """
     interface = reference.path
-    texts = (config.consumer.references.get(name or interface) or ReferenceConfig()).urls or ()
-    urls = [URL.parse(text) for text in texts]
+    consumer = config.consumer
+    settings = consumer.references.get(name or interface) or ReferenceConfig()
+    urls = [URL.parse(text) for text in settings.urls or ()]
+    if reference.get_parameter(MESH_ENABLE_KEY, boolean, False):
+        if settings.registries or len(urls) > 1 or (urls and urls[0].protocol != "tri"):
+            raise ConfigError("mesh discovery takes one Triple endpoint and no registries")
+        if not urls:
+            services = reference.get_parameter(PROVIDED_BY_KEY, comma_separated, ())
+            if len(services) != 1:
+                raise ConfigError("mesh discovery requires exactly one provided_by service")
+            namespace = (
+                settings.provider_namespace or consumer.provider_namespace or os.getenv("POD_NAMESPACE") or "default"
+            )
+            domain = (os.getenv("CLUSTER_DOMAIN") or "cluster.local").rstrip(".")
+            labels = [services[0], namespace, "svc", *domain.split(".")]
+            host = ".".join(labels)
+            if len(host) > 253 or any(
+                not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", item) for item in labels
+            ):
+                raise ConfigError("invalid mesh service name, namespace or cluster domain")
+            urls = [URL(protocol="tri", host=host, port=settings.provider_port or consumer.provider_port or 80)]
+    elif reference.get_parameter(UNLOAD_CLUSTER_RELATED_KEY, boolean, False):
+        raise ConfigError("unload_cluster_related requires mesh_enable")
+
     return [url.replace(path=url.path or interface) for url in urls]
 
 
@@ -227,6 +523,9 @@ def reference_registries(config: DubboConfig, name: str, scope: ApplicationScope
     """
     consumer = config.consumer
     reference = consumer.references.get(name) or ReferenceConfig()
+    mesh = boolean(to_url_parameters(consumer, reference).get(MESH_ENABLE_KEY, "false"))
+    if (reference.scope or consumer.scope) == "local" or mesh:
+        return []
     owner = f"reference {name!r}"
 
     if reference.urls:
@@ -243,6 +542,40 @@ def reference_registries(config: DubboConfig, name: str, scope: ApplicationScope
     return subscribed
 
 
+def _policies(defaults: ConsumerConfig | ProviderConfig, local: ReferenceConfig | ServiceConfig) -> dict[str, object]:
+    # Remote provider URLs and governance updates cannot select local code.
+    policies: dict[str, dict[str, str]] = {}
+    keys = ("validation", "cache", "mock") if isinstance(local, ReferenceConfig) else ("validation", "cache")
+    for layer in (defaults, local):
+        for method, options in (("", layer), *layer.methods.items()):
+            for key in keys:
+                if value := getattr(options, key):
+                    policies.setdefault(method, {})[key] = value
+    return {METHOD_POLICIES: policies} if policies else {}
+
+
+def _auth_settings(
+    service: Service, defaults: ConsumerConfig | ProviderConfig, local: ReferenceConfig | ServiceConfig
+) -> dict[str, object]:
+    parameters = to_url_parameters(defaults, local)
+    if not boolean(parameters.get(AUTH_KEY, "false")):
+        return {}
+    scheme = parameters.get(AUTHENTICATOR_KEY, "basic")
+    if scheme == "basic":
+        identity = local.username if local.username is not None else defaults.username
+        secret = local.password if local.password is not None else defaults.password
+        if not identity or ":" in identity or not secret:
+            raise ConfigError("basic auth needs a username without colons and a password")
+    elif scheme == "accesskey":
+        identity = local.access_key_id if local.access_key_id is not None else defaults.access_key_id
+        secret = local.secret_access_key if local.secret_access_key is not None else defaults.secret_access_key
+        if not identity or not secret:
+            raise ConfigError("accesskey auth needs access_key_id and secret_access_key")
+    else:
+        raise ConfigError(f"unknown authenticator {scheme!r}")
+    return {RPC_CREDENTIALS: RpcCredentials(service.java_interface or service.interface, scheme, identity, secret)}
+
+
 def _with_token(parameters: dict[str, str], generated: str) -> dict[str, str]:
     """Return ``parameters`` with a ``token`` of true replaced by ``generated``, and one of false left out."""
     match parameters.get(TOKEN_KEY):
@@ -254,33 +587,73 @@ def _with_token(parameters: dict[str, str], generated: str) -> dict[str, str]:
             return parameters
 
 
+def _enabled(config: DubboConfig, name: str) -> bool:
+    configured = config.provider.services.get(name) or ServiceConfig()
+    export = configured.export if configured.export is not None else config.provider_for(name).export
+    return export is not False
+
+
 def _service_protocols(config: DubboConfig, name: str) -> tuple[str, ...]:
     """Return the names of the protocols the service ``name`` of ``provider.services`` is served with."""
-    provider = config.provider
-    configured = provider.services.get(name) or ServiceConfig()
+    provider = config.provider_for(name)
+    configured = config.provider.services.get(name) or ServiceConfig()
+    if not _enabled(config, name) or (configured.scope or provider.scope) in ("local", "none"):
+        return ()
     return _first(configured.protocols, provider.protocols, tuple(config.protocols))
 
 
 def _registry(config: DubboConfig, name: str, scope: ApplicationScope) -> URL:
     # The MetadataService of instances is called with the TLS settings of the application.
+    tls, credentials = _tls_settings(config.tls, server=False, enabled=config.consumer.ssl_enabled)
     consumer = URL(
         protocol="consumer",
-        parameters=_tls_parameters(config.tls),
-        attributes={APPLICATION_SCOPE: scope} | _ssl_context(config.tls and config.tls.client_context),
+        parameters=tls,
+        attributes={APPLICATION_SCOPE: scope} | credentials,
     )
     attributes: dict[str, object] = {APPLICATION_SCOPE: scope, METADATA_CONSUMER_URL: consumer}
-    if config.metadata_report is not None:
-        attributes[METADATA_REPORT_URL] = config.metadata_report.to_url().replace(attributes={APPLICATION_SCOPE: scope})
+    registry = config.registries[name]
+    url = _cache_settings(config, registry.to_url())
+    protection = config.application.enable_empty_protection
+    if protection is not None and ENABLE_EMPTY_PROTECTION_KEY not in url.parameters:
+        url = url.update_parameters({ENABLE_EMPTY_PROTECTION_KEY: to_text(protection)})
+    mode = config.application.register_mode
+    if mode is not None and REGISTER_MODE_KEY not in url.parameters:
+        url = url.update_parameters({REGISTER_MODE_KEY: str(mode)})
 
-    return config.registries[name].to_url().replace(attributes=attributes)
+    report = config.metadata_reports.get(name, config.metadata_report)
+    if report is not None and report.registry in (None, name):
+        attributes[METADATA_REPORT_URL] = _cache_settings(config, report.to_url()).replace(
+            attributes={APPLICATION_SCOPE: scope}
+        )
+    elif registry.use_as_metadata_center is False:
+        centers = [r for r in config.registries.values() if r.use_as_metadata_center]
+        if len(centers) > 1:
+            raise ConfigError(f"registry {name!r} has several metadata centers, select one with metadata_report")
+        attributes[METADATA_REPORT_URL] = (
+            _cache_settings(config, centers[0].to_url()).replace(attributes={APPLICATION_SCOPE: scope})
+            if centers
+            else None
+        )
+
+    return url.replace(attributes=attributes)
 
 
-def _attributes(config: DubboConfig, scope: ApplicationScope, ssl_context: object) -> dict[str, object]:
+def _cache_settings(config: DubboConfig, url: URL) -> URL:
+    settings = {}
+    application = config.application
+    if application.enable_file_cache is not None:
+        settings[FILE_CACHE_KEY] = to_text(application.enable_file_cache)
+    if application.file_cache_ttl is not None:
+        settings[FILE_CACHE_TTL_KEY] = to_milliseconds(application.file_cache_ttl)
+    return url.update_parameters(settings)
+
+
+def _attributes(config: DubboConfig, scope: ApplicationScope) -> dict[str, object]:
     attributes: dict[str, object] = {APPLICATION_SCOPE: scope}
     if config.config_center is not None:
         attributes[CONFIG_CENTER_URL] = config.config_center.to_url().replace(attributes={APPLICATION_SCOPE: scope})
 
-    return attributes | _ssl_context(ssl_context)
+    return attributes
 
 
 def _advertised_port(config: DubboConfig, protocol: ProtocolConfig) -> dict[str, object]:
@@ -288,12 +661,36 @@ def _advertised_port(config: DubboConfig, protocol: ProtocolConfig) -> dict[str,
     return {} if port is None else {ADVERTISED_PORT: port}
 
 
-def _tls_parameters(tls: TLSConfig | None) -> dict[str, str]:
-    return {} if tls is None else {SSL_ENABLED_KEY: "true"} | to_url_parameters(tls)
+def _tls_settings(
+    tls: TLSConfig | None, *, server: bool, enabled: bool | None
+) -> tuple[dict[str, str], dict[str, object]]:
+    """Resolve the files of one side, keeping its secrets outside the URL text."""
+    if enabled is False:
+        return {SSL_ENABLED_KEY: "false"}, {}
+    if tls is None:
+        return ({SSL_ENABLED_KEY: "true"} if enabled else {}), {}
+    cert = tls.server_certfile if server else tls.client_certfile
+    key = tls.server_keyfile if server else tls.client_keyfile
+    ca = tls.server_cafile if server else tls.client_cafile
+    password = tls.server_key_password if server else tls.client_key_password
+    if password is None:
+        password = tls.key_password
+    context = tls.server_context if server else tls.client_context
+    attributes: dict[str, object] = {}
+    if context is not None:
+        attributes[SSL_CONTEXT] = context
+    elif password is not None:
+        attributes[TLS_KEY_PASSWORD] = KeyPassword(password)
+    effective = attrs.evolve(tls, certfile=cert or tls.certfile, keyfile=key or tls.keyfile, cafile=ca or tls.cafile)
+    return {SSL_ENABLED_KEY: "true"} | to_url_parameters(effective), attributes
 
 
-def _ssl_context(context: object) -> dict[str, object]:
-    return {} if context is None else {SSL_CONTEXT: context}
+def _matching_methods(configured: Mapping[str, MethodConfig], service: Service) -> dict[str, MethodConfig]:
+    return {m.name: configured[m.name] for m in service.methods if m.name in configured}
+
+
+def _consumer_methods(configured: Mapping[str, MethodConfig]) -> dict[str, MethodConfig]:
+    return {name: attrs.evolve(method, **dict.fromkeys(_SERVICE_METHOD_FIELDS)) for name, method in configured.items()}
 
 
 def _check_methods(owner: str, configured: Mapping[str, object], service: Service) -> None:

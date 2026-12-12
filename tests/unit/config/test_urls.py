@@ -15,7 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import csv
 import ssl
+from pathlib import Path
 
 import attrs
 import pytest
@@ -35,6 +37,7 @@ from dubbo.config import (
     ProviderConfig,
     ReferenceConfig,
     RegistryConfig,
+    RegistryMode,
     RestConfig,
     ServiceConfig,
     ShutdownConfig,
@@ -50,7 +53,9 @@ from dubbo.config.urls import (
     service_urls,
 )
 from dubbo.extension import ApplicationScope
+from dubbo.registry.consumer import Consumer
 from dubbo.rpc.definition import Method, Service
+from dubbo.rpc.invocation import method_timeout
 from dubbo.url import (
     ADVERTISED_PORT,
     APPLICATION_SCOPE,
@@ -114,6 +119,101 @@ def test_a_service_takes_the_providers_settings_under_its_own():
     assert registries[0].attributes[APPLICATION_SCOPE] is SCOPE
 
 
+@pytest.mark.parametrize("override", [0.25, None])
+def test_method_settings_survive_the_merge_of_provider_and_reference_urls(override):
+    with Path(__file__).with_name("data").joinpath("orders.csv").open(newline="") as capture:
+        rows = {row["override"]: row for row in csv.DictReader(capture)}
+    expected = rows["" if override is None else str(round(override * 1000))]
+    orders = _service("api.Orders", "getOrder", "createOrder")
+    provider = DubboConfig(
+        application=ApplicationConfig(name="orders", version="2026.1"),
+        protocols={"tri": ProtocolConfig(port=50051), "dubbo": ProtocolConfig(port=20880)},
+        provider=ProviderConfig(
+            timeout=2,
+            services={
+                orders.interface: ServiceConfig(
+                    group="retail", version="1.0", timeout=1.5, methods={"getOrder": MethodConfig(timeout=0.8)}
+                )
+            },
+        ),
+    )
+    reference = ReferenceConfig(
+        group="retail",
+        version="1.0",
+        protocol="tri",
+        timeout=0.6,
+        methods={"getOrder": MethodConfig(timeout=override, retries=1), "createOrder": MethodConfig(retries=0)},
+    )
+    caller = DubboConfig(
+        application=ApplicationConfig(name="checkout", version="2.0"),
+        consumer=ConsumerConfig(timeout=1, references={orders.interface: reference}),
+    )
+
+    tri, dubbo = service_urls(provider, orders, SCOPE)
+    url = reference_url(caller, orders, SCOPE)
+    consumer = Consumer(interface=url.path, group=reference.group, version=reference.version, parameters=url.parameters)
+    call = consumer.prepare(tri)
+    peer = consumer.direct(URL.parse("tri://host:50051/api.Orders?timeout=1500"))
+
+    assert consumer.prepare(dubbo) is None
+    assert call is not None
+    assert tri.parameters["application.version"] == expected["provider_app"]
+    assert tri.parameters["version"] == expected["service_version"]
+    assert tri.parameters["timeout"] == expected["service_timeout"]
+    assert tri.parameters["getOrder.timeout"] == expected["method_timeout"]
+    assert call.parameters["application.version"] == expected["consumer_app"]
+    assert call.parameters["version"] == expected["call_version"]
+    assert call.parameters["timeout"] == expected["call_timeout"]
+    assert method_timeout(call, "getOrder") == int(expected["discovered"]) / 1000
+    assert method_timeout(peer, "getOrder") == int(expected["direct"]) / 1000
+    assert method_timeout(call, "createOrder") == int(expected["create_timeout"]) / 1000
+    assert call.parameters["getOrder.retries"] == expected["get_retries"]
+    assert call.parameters["createOrder.retries"] == expected["create_retries"]
+
+
+def test_method_defaults_apply_to_matching_services_only_and_keep_explicit_zero_and_false():
+    service = _service("Orders", "get")
+    defaults = {
+        "get": MethodConfig(timeout=2, retries=4, sticky=True, weight=80, executes=5),
+        "search": MethodConfig(timeout=1),
+    }
+    config = DubboConfig(
+        application=ApplicationConfig(parameters={"region": "east"}),
+        provider=ProviderConfig(
+            deprecated=True,
+            methods=defaults,
+            services={"Orders": ServiceConfig(deprecated=False, methods={"get": MethodConfig(weight=0)})},
+        ),
+        consumer=ConsumerConfig(
+            protocol="dubbo",
+            provided_by=("orders",),
+            methods=defaults,
+            references={
+                "Orders": ReferenceConfig(
+                    parameters={"protocol": "tri", "region": "west"},
+                    methods={"get": MethodConfig(retries=0, sticky=False)},
+                )
+            },
+        ),
+    )
+
+    [served] = service_urls(config, service, SCOPE)
+    called = reference_url(config, service, SCOPE)
+
+    assert (served.parameters["get.weight"], served.parameters["deprecated"]) == ("0", "false")
+    assert (served.parameters["region"], served.parameters["get.executes"]) == ("east", "5")
+    assert "search.timeout" not in served.parameters
+    assert called.parameters == {
+        "protocol": "tri",
+        "provided-by": "orders",
+        "region": "west",
+        "get.timeout": "2000",
+        "get.retries": "0",
+        "get.sticky": "false",
+    }
+    assert "search.timeout" in reference_url(config, service, SCOPE, generic=True).parameters
+
+
 def test_plain_http_settings_reach_the_service_urls_after_rest():
     cors = CorsConfig(allowed_origins=("https://a.example", "https://b.example"), allow_credentials=True, max_age=60)
     openapi = OpenAPIConfig(enabled=True, info_title="Shop", settings={"swagger-ui.cdn": "https://cdn.internal"})
@@ -167,6 +267,29 @@ def test_each_protocol_advertises_its_own_port_else_that_of_the_application():
     assert ADVERTISED_PORT not in service_urls(unset, _service("Users"), SCOPE)[0].attributes
 
 
+def test_a_reference_overrides_the_connection_and_forking_defaults():
+    config = DubboConfig(
+        consumer=ConsumerConfig(
+            init=False,
+            lazy=True,
+            connect_timeout=0.5,
+            cluster="forking",
+            forks=2,
+            reconnect_interval=0.75,
+            references={"Users": ReferenceConfig(init=True, lazy=False, forks=0, reconnect=False)},
+        )
+    )
+    url = reference_url(config, _service("Users"), SCOPE)
+    assert url.parameters == {
+        "lazy": "false",
+        "connect-timeout": "500",
+        "cluster": "forking",
+        "forks": "0",
+        "reconnect": "false",
+        "reconnect.interval": "750",
+    }
+
+
 def test_a_reference_takes_the_consumers_settings_and_its_subscribing_registries():
     config = DubboConfig(
         application=ApplicationConfig(name="orders", advertised_host="10.0.0.1"),
@@ -187,6 +310,26 @@ def test_a_reference_takes_the_consumers_settings_and_its_subscribing_registries
     assert url.attributes[APPLICATION_SCOPE] is SCOPE
     assert direct_urls(config, url) == []
     assert reference_registries(config, "Users", SCOPE) == [URL.parse("zookeeper://zk:2181")]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{"protocol": "tri"}, {"parameters": {"protocol": "tri"}}, {"protocol": "tri", "parameters": {"protocol": "tri"}}],
+)
+def test_a_reference_selects_the_protocol_by_field_or_parameter(settings):
+    config = DubboConfig(consumer=ConsumerConfig(references={"Users": ReferenceConfig(**settings)}))
+
+    assert reference_url(config, _service("Users"), SCOPE).parameters["protocol"] == "tri"
+
+
+def test_an_empty_protocol_selection_cannot_allow_all_providers():
+    with pytest.raises(ValueError, match="protocol needs at least one protocol name"):
+        ReferenceConfig(protocol=" , ")
+
+
+def test_a_reference_rejects_conflicting_protocols():
+    with pytest.raises(ValueError, match="protocol"):
+        ReferenceConfig(protocol="tri", parameters={"protocol": "dubbo"})
 
 
 def test_a_direct_reference_calls_its_urls_with_the_tags_they_are_written_with():
@@ -294,6 +437,64 @@ def test_internal_services_take_the_settings_of_the_protocols_of_the_services_bu
         ),
     }
     assert urls["tri"].attributes == {APPLICATION_SCOPE: SCOPE}
+
+
+def test_registration_mode_and_report_selection_are_resolved_per_registry():
+    config = DubboConfig(
+        application=ApplicationConfig(name="orders", register_mode=RegistryMode.INSTANCE),
+        registries={
+            "east": RegistryConfig(address="zookeeper://east", use_as_metadata_center=True),
+            "west": RegistryConfig(address="nacos://west?register-mode=all", use_as_metadata_center=False),
+            "test": RegistryConfig(address="zookeeper://test", mode=RegistryMode.INTERFACE),
+        },
+        metadata_report=MetadataReportConfig(address="nacos://shared", registry="test", timeout=0.5),
+    )
+
+    east, west, test = service_registries(config, "Orders", SCOPE)
+    assert [url.parameters["register-mode"] for url in (east, west, test)] == ["instance", "all", "interface"]
+    assert METADATA_REPORT_URL not in east.attributes
+    assert west.attributes[METADATA_REPORT_URL] == URL.parse("zookeeper://east")
+    assert test.attributes[METADATA_REPORT_URL] == URL.parse("nacos://shared?timeout=500")
+    assert reference_registries(config, "Orders", SCOPE)[1].attributes[METADATA_REPORT_URL] == URL.parse(
+        "zookeeper://east"
+    )
+
+
+def test_named_reports_are_shared_by_providers_and_consumers_of_one_registry_only():
+    config = DubboConfig(
+        application=ApplicationConfig(name="orders"),
+        registries={
+            "east": RegistryConfig(address="zookeeper://east"),
+            "west": RegistryConfig(address="nacos://west", cluster="failfast"),
+        },
+        metadata_reports={"east": MetadataReportConfig(address="zookeeper://east-meta")},
+        metadata_report=MetadataReportConfig(address="nacos://shared"),
+    )
+    for resolve in (service_registries, reference_registries):
+        east, west = resolve(config, "Orders", SCOPE)
+        assert west.parameters["cluster"] == "failfast"
+        assert east.attributes[METADATA_REPORT_URL] == URL.parse("zookeeper://east-meta")
+        assert west.attributes[METADATA_REPORT_URL] == URL.parse("nacos://shared")
+
+
+def test_export_and_registration_have_independent_scopes():
+    config = DubboConfig(
+        protocols={"tri": ProtocolConfig(register=False), "dubbo": ProtocolConfig(serialization="hessian2")},
+        provider=ProviderConfig(
+            export=False,
+            services={
+                "Users": ServiceConfig(export=True, owner="ops"),
+                "Orders": ServiceConfig(export=True, register=False),
+            },
+        ),
+    )
+
+    assert service_urls(config, _service("Internal"), SCOPE) == []
+    tri, dubbo = service_urls(config, _service("Users"), SCOPE)
+    assert tri.parameters == {"register": "false", "owner": "ops"}
+    assert dubbo.parameters == {"serialization": "hessian2", "owner": "ops"}
+    assert [url.parameters["register"] for url in service_urls(config, _service("Orders"), SCOPE)] == ["false", "false"]
+    assert "serialization" not in internal_service_urls(config, ["Orders"], SCOPE)["dubbo"].parameters
 
 
 def test_registries_name_the_metadata_report_set_apart_from_them():
@@ -473,3 +674,175 @@ def test_a_reference_leaves_out_the_settings_of_methods_that_only_providers_read
         "getUser.retries",
         "getUser.loadbalance",
     }
+
+
+def test_filter_lists_append_and_an_empty_list_clears_inherited_names():
+    config = DubboConfig(
+        consumer=ConsumerConfig(
+            filters=("trace",),
+            attempt_filters=("attempt",),
+            references={
+                "Users": ReferenceConfig(filters=("custom", "-trace"), attempt_filters=()),
+            },
+        ),
+        provider=ProviderConfig(filters=("first",), services={"Users": ServiceConfig(filters=("last",))}),
+    )
+    reference = reference_url(config, _service("Users"), SCOPE)
+    assert reference.parameters["reference.filter"] == "trace,custom,-trace"
+    assert reference.parameters["reference.attempt-filter"] == ""
+    [provider] = service_urls(config, _service("Users"), SCOPE)
+    assert provider.parameters["service.filter"] == "first,last"
+
+
+def test_tls_role_specific_material_and_passwords_stay_on_their_own_side():
+    tls = TLSConfig(
+        server_certfile="server.pem",
+        server_keyfile="s.key",
+        server_key_password="server-secret",
+        client_certfile="client.pem",
+        client_keyfile="c.key",
+        client_key_password="client-secret",
+    )
+    config = DubboConfig(tls=tls)
+    [served] = service_urls(config, _service("Users"), SCOPE)
+    caller = reference_url(config, _service("Users"), SCOPE)
+    assert served.parameters["tls-cert-file"] == "server.pem"
+    assert caller.parameters["tls-cert-file"] == "client.pem"
+    for url in (served, caller, internal_service_urls(config, ["Users"], SCOPE)["tri"]):
+        assert "-secret" not in url.render_as_string(hide_secrets=False)
+        assert "-secret" not in repr(url.attributes)
+    assert "-secret" not in repr(config)
+
+
+def test_named_provider_selects_one_set_of_defaults_for_export_registration_and_metadata():
+    config = DubboConfig(
+        application=ApplicationConfig(name="warehouse"),
+        protocols={"first": ProtocolConfig(name="tri"), "second": ProtocolConfig(name="dubbo")},
+        registries={
+            "one": RegistryConfig(address="zookeeper://host:1"),
+            "two": RegistryConfig(address="zookeeper://host:2"),
+        },
+        provider=ProviderConfig(
+            protocols=("first",),
+            registries=("one",),
+            weight=1,
+            services={"Users": ServiceConfig(provider="secondary", weight=5, document="https://example.org/service")},
+        ),
+        providers={
+            "secondary": ProviderConfig(
+                protocols=("second",),
+                registries=("two",),
+                accepts=3,
+                layer="storage",
+                weight=2,
+            )
+        },
+    )
+    (service,) = service_urls(config, _service("Users"), SCOPE)
+    assert (service.protocol, service.parameters["weight"]) == ("dubbo", "5")
+    assert (service.parameters["layer"], service.parameters["document"]) == ("storage", "https://example.org/service")
+    assert [url.port for url in service_registries(config, "Users", SCOPE)] == [2]
+    assert internal_service_urls(config, ["Users"], SCOPE)["dubbo"].parameters["accepts"] == "3"
+    assert service_urls(config, _service("Else"), SCOPE)[0].protocol == "tri"
+    with pytest.raises(ValueError, match="undefined provider"):
+        attrs.evolve(config, providers={})
+
+
+def test_application_protocol_is_an_internal_fallback_and_does_not_pin_references():
+    config = DubboConfig(application=ApplicationConfig(name="warehouse", register_consumer=True, protocol="dubbo"))
+    assert list(internal_service_urls(config, [], SCOPE)) == ["dubbo"]
+    assert list(internal_service_urls(config, ["Users"], SCOPE)) == ["tri"]
+    assert "protocol" not in reference_url(config, _service("Users"), SCOPE).parameters
+
+
+def test_mesh_service_address_is_independent_of_registry_namespace(monkeypatch):
+    monkeypatch.setenv("POD_NAMESPACE", "pod")
+    monkeypatch.setenv("CLUSTER_DOMAIN", "example.cluster")
+    config = DubboConfig(
+        application=ApplicationConfig(name="web"),
+        registries=REGISTRIES,
+        consumer=ConsumerConfig(
+            mesh_enable=True,
+            provided_by=("orders",),
+            references={
+                "Users": ReferenceConfig(provider_namespace="team", provider_port=9080),
+                "Explicit": ReferenceConfig(urls=("tri://127.0.0.1:5",)),
+            },
+        ),
+    )
+    for name, host, port in [
+        ("Users", "orders.team.svc.example.cluster", 9080),
+        ("Default", "orders.pod.svc.example.cluster", 80),
+        ("Explicit", "127.0.0.1", 5),
+    ]:
+        (endpoint,) = direct_urls(config, reference_url(config, _service(name), SCOPE))
+        assert (endpoint.protocol, endpoint.host, endpoint.port) == ("tri", host, port)
+        assert reference_registries(config, name, SCOPE) == []
+
+
+@pytest.mark.parametrize("apps", [(), ("a", "b"), ("a/b",), ("x.y",)])
+def test_mesh_service_names_are_unambiguous_dns_labels(apps):
+    config = DubboConfig(consumer=ConsumerConfig(mesh_enable=True, provided_by=apps))
+    with pytest.raises(ConfigError, match="mesh"):
+        direct_urls(config, reference_url(config, _service("Users"), SCOPE))
+
+
+def test_method_parameters_follow_each_side_and_precedence_without_bypassing_declared_fields():
+    defaults = MethodConfig(parameters={"custom": "base", "another": "0"})
+    config = DubboConfig(
+        application=ApplicationConfig(owner="app"),
+        provider=ProviderConfig(methods={"get": defaults}),
+        consumer=ConsumerConfig(
+            owner="default",
+            methods={"get": defaults},
+            references={
+                "Orders": ReferenceConfig(
+                    owner="checkout", methods={"get": MethodConfig(parameters={"custom": "override"})}
+                )
+            },
+        ),
+    )
+    orders = _service("Orders", "get")
+    [served] = service_urls(config, orders, SCOPE)
+    referred = reference_url(config, orders, SCOPE)
+    assert served.parameters["get.custom"] == "base"
+    assert served.parameters["owner"] == "app"
+    assert referred.parameters["owner"] == "checkout"
+    assert referred.parameters["get.custom"] == "override"
+    assert referred.parameters["get.another"] == "0"
+    with pytest.raises(ValueError, match="set the weight field"):
+        MethodConfig(parameters={"weight": "1"})
+
+
+def test_triple_choices_respect_scope_across_typed_and_raw_settings():
+    service = _service("Orders", "get")
+    config = DubboConfig(
+        protocols={"rpc": ProtocolConfig(name="tri", triple=TripleConfig(content_type="application/grpc+json"))},
+    )
+    assert reference_url(config, service, SCOPE).parameters["tri.content-type"] == "application/grpc+json"
+    consumer = ConsumerConfig(
+        content_type="application/proto",
+        methods={"get": MethodConfig(content_type="application/grpc")},
+        references={
+            "Orders": ReferenceConfig(
+                parameters={"tri.content-type": "application/json", "get.tri.content-type": "application/grpc+json"}
+            )
+        },
+    )
+    options = reference_url(attrs.evolve(config, consumer=consumer), service, SCOPE).parameters
+    assert options["tri.content-type"] == "application/json"
+    assert options["get.tri.content-type"] == "application/grpc+json"
+    bad = ConsumerConfig(content_type="application/json", triple=TripleConfig(content_type="application/grpc"))
+    with pytest.raises(ConfigError, match=r"conflicting settings for tri\.content-type"):
+        reference_url(attrs.evolve(config, consumer=bad), service, SCOPE)
+
+
+def test_service_cannot_overwrite_an_outer_raw_allow_list():
+    config = DubboConfig(
+        protocols={"tri": ProtocolConfig(parameters={"tri.content-types": "application/json"})},
+        provider=ProviderConfig(
+            services={"Orders": ServiceConfig(parameters={"tri.content-types": "application/proto"})}
+        ),
+    )
+    with pytest.raises(ConfigError, match="no common Triple content type"):
+        service_urls(config, _service("Orders", "get"), SCOPE)

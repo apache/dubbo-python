@@ -37,15 +37,20 @@ from collections.abc import Mapping
 from types import MappingProxyType
 
 __all__ = [
+    "ACCEPTS_KEY",
     "ACCESSLOG_KEY",
     "ACCESS_KEY_KEY",
     "ACK_DELAY_EXPONENT_KEY",
     "ACTIVES_KEY",
     "APPLICATION_KEY",
+    "APPLICATION_VERSION_KEY",
     "ARCHITECTURE_KEY",
     "ATTEMPT_FILTER_KEY",
+    "AUTHENTICATOR_KEY",
+    "AUTH_KEY",
     "BACKUP_KEY",
     "BROADCAST_FAIL_PERCENT_KEY",
+    "BUFFER_KEY",
     "CATEGORY_KEY",
     "CA_CERT_FILE_KEY",
     "CHECK_KEY",
@@ -53,6 +58,7 @@ __all__ = [
     "CLUSTER_KEY",
     "COMPRESSOR_KEY",
     "CONGESTION_CONTROL_KEY",
+    "CONNECTIONS_KEY",
     "CONNECTION_INITIAL_WINDOW_SIZE_KEY",
     "CONNECT_TIMEOUT_KEY",
     "CONSUMERS_CATEGORY",
@@ -63,6 +69,8 @@ __all__ = [
     "CORS_EXPOSED_HEADERS_KEY",
     "CORS_KEY",
     "CORS_MAX_AGE_KEY",
+    "CYCLE_REPORT_INTERVAL_KEY",
+    "CYCLE_REPORT_KEY",
     "DEFAULT_CHECK",
     "DEFAULT_CLUSTER",
     "DEFAULT_CONFIG_CENTER_CHECK",
@@ -104,49 +112,94 @@ __all__ = [
     "DEFAULT_WEIGHT",
     "DEPRECATED_KEY",
     "DISABLE_ACTIVE_MIGRATION_KEY",
+    "DOCUMENT_KEY",
+    "DUBBO_MAGIC",
     "DUBBO_VERSION",
     "DUBBO_VERSION_KEY",
+    "DYNAMIC_KEY",
+    "EMPTY_PROTECTION_TIMEOUT_KEY",
+    "ENABLE_EMPTY_PROTECTION_KEY",
+    "ENABLE_PUSH_KEY",
     "ENDPOINTS_KEY",
     "ENVIRONMENT_KEY",
     "EXECUTES_KEY",
+    "EXECUTOR_KEY",
+    "EXECUTOR_MANAGEMENT_MODE_KEY",
+    "EXHAUSTED_LISTENERS_KEY",
+    "EXPORTER_LISTENER_KEY",
     "EXTRA_KEYS_KEY",
+    "EXT_PROTOCOL_KEY",
     "FAILBACK_TASKS_KEY",
+    "FILE_CACHE_KEY",
+    "FILE_CACHE_TTL_KEY",
+    "FILE_KEY",
     "FORCE_TAG_KEY",
     "FORKS_KEY",
     "GENERIC_KEY",
     "GROUP_KEY",
     "HASH_ARGUMENTS_KEY",
     "HASH_NODES_KEY",
+    "HEADER_TABLE_SIZE_KEY",
     "HEALTH_ENABLED_KEY",
     "HEARTBEAT_KEY",
     "HEARTBEAT_TIMEOUT_KEY",
     "HTTP3_ENABLED_KEY",
     "HTTP3_KEY",
     "HTTP3_NEGOTIATION_KEY",
+    "INITIAL_MAX_STREAM_DATA_BIDI_LOCAL_KEY",
+    "INITIAL_MAX_STREAM_DATA_BIDI_REMOTE_KEY",
     "INITIAL_UNI_WINDOW_SIZE_KEY",
     "INITIAL_WINDOW_SIZE_KEY",
     "INTERFACE_KEY",
+    "INVOKER_LISTENER_KEY",
+    "IS_EXTRA_KEY",
     "KEEP_ALIVE_INTERVAL_KEY",
+    "KEEP_ALIVE_KEY",
     "KEEP_ALIVE_TIMEOUT_KEY",
+    "LAYER_KEY",
+    "LAZY_KEY",
     "LEAST_ACTIVE_LOADBALANCE",
     "LOADBALANCE_KEY",
+    "LOCAL_PROTOCOL",
     "MAX_ACK_DELAY_KEY",
+    "MAX_BODY_SIZE_KEY",
+    "MAX_CHUNK_SIZE_KEY",
     "MAX_CONCURRENT_CALLS_KEY",
     "MAX_CONCURRENT_STREAMS_KEY",
     "MAX_CONCURRENT_UNI_STREAMS_KEY",
+    "MAX_FRAME_SIZE_KEY",
     "MAX_HEADER_LIST_SIZE_KEY",
+    "MAX_HEADER_SIZE_KEY",
+    "MAX_INITIAL_LINE_LENGTH_KEY",
     "MAX_RECEIVE_MESSAGE_SIZE_KEY",
+    "MAX_RESPONSE_BODY_SIZE_KEY",
+    "MAX_SEND_MESSAGE_SIZE_KEY",
+    "MERGER_KEY",
+    "MESH_ENABLE_KEY",
     "METADATA_REVISION_KEY",
     "METADATA_SERVICE_URL_PARAMS_KEY",
     "METADATA_SERVICE_VERSION_KEY",
     "METADATA_STORAGE_TYPE_KEY",
     "METHODS_KEY",
     "NAMESPACE_KEY",
+    "OPENAPIS_KEY",
+    "OPENAPI_CACHE_KEY",
+    "OPENAPI_DEFAULT_CONSUMES_MEDIA_TYPES_KEY",
+    "OPENAPI_DEFAULT_HTTP_METHODS_KEY",
+    "OPENAPI_DEFAULT_HTTP_STATUS_CODES_KEY",
     "OPENAPI_ENABLED_KEY",
+    "OPENAPI_EXTERNAL_DOCS_DESCRIPTION_KEY",
+    "OPENAPI_EXTERNAL_DOCS_URL_KEY",
+    "OPENAPI_GROUPS_KEY",
+    "OPENAPI_INFO_CONTACT_EMAIL_KEY",
+    "OPENAPI_INFO_CONTACT_NAME_KEY",
+    "OPENAPI_INFO_CONTACT_URL_KEY",
     "OPENAPI_INFO_DESCRIPTION_KEY",
     "OPENAPI_INFO_TITLE_KEY",
     "OPENAPI_INFO_VERSION_KEY",
+    "OPENAPI_INTERFACES_KEY",
     "OPENAPI_KEY",
+    "OPENAPI_NAME_STRATEGY_KEY",
     "OPENAPI_PATH_KEY",
     "OPENAPI_REDOC_CDN_KEY",
     "OPENAPI_SECURITY_KEY",
@@ -155,15 +208,21 @@ __all__ = [
     "OPENAPI_SETTINGS_KEY",
     "OPENAPI_SWAGGER_UI_CDN_KEY",
     "OPENAPI_SWAGGER_UI_KEY",
+    "OPENAPI_VERSIONS_KEY",
     "ORGANIZATION_KEY",
     "OWNER_KEY",
     "PASSWORD_KEY",
     "PATH_KEY",
     "PAYLOAD_KEY",
     "PREFERRED_KEY",
+    "PREFERRED_PROTOCOL_KEY",
     "PREFER_SERIALIZATION_KEY",
+    "PROTOCOL_KEY",
     "PROVIDED_BY_KEY",
     "PROVIDERS_CATEGORY",
+    "QUEUES_KEY",
+    "RECONNECT_INTERVAL_KEY",
+    "RECONNECT_KEY",
     "REFERENCE_FILTER_KEY",
     "REFLECTION_ENABLED_KEY",
     "REGISTER_KEY",
@@ -173,24 +232,38 @@ __all__ = [
     "REGISTRY_ZONE_KEY",
     "RELEASE_KEY",
     "REMOTE_APPLICATION_KEY",
+    "REPORT_DEFINITION_KEY",
+    "REPORT_METADATA_KEY",
+    "REST_CASE_SENSITIVE_MATCH_KEY",
     "REST_DEFAULT_MAPPING_KEY",
+    "REST_DISALLOWED_CONTENT_TYPES_KEY",
     "REST_ENABLED_KEY",
+    "REST_FORMAT_PARAMETER_NAME_KEY",
     "REST_KEY",
+    "REST_SUFFIX_PATTERN_MATCH_KEY",
+    "REST_TRAILING_SLASH_MATCH_KEY",
     "RETRIES_KEY",
+    "RETRY_PERIOD_KEY",
+    "RETRY_TIMES_KEY",
+    "RETURN_KEY",
     "ROUTER_KEY",
     "SECRET_KEY_KEY",
+    "SENT_KEY",
     "SERIALIZATION_IDS",
     "SERIALIZATION_KEY",
     "SERVER_KEY",
     "SERVICE_FILTER_KEY",
     "SESSION_KEY",
+    "SHARE_CONNECTIONS_KEY",
     "SHUTWAIT_KEY",
     "SIDE_KEY",
     "SIMPLIFIED_KEY",
     "SSL_ENABLED_KEY",
     "STICKY_KEY",
     "SUBSCRIBE_KEY",
+    "SYNC_REPORT_KEY",
     "TAG_KEY",
+    "THREADS_KEY",
     "TIMEOUT_KEY",
     "TIMESTAMP_KEY",
     "TLS_CERT_FILE_KEY",
@@ -200,9 +273,18 @@ __all__ = [
     "TPS_INTERVAL_KEY",
     "TPS_KEY",
     "TRIPLE_KEY",
+    "TRI_CONTENT_TYPES_KEY",
+    "TRI_CONTENT_TYPE_KEY",
+    "TRI_HTTP1_PORT_KEY",
+    "TRI_HTTP_VERSION_KEY",
+    "TRI_SERIALIZATIONS_KEY",
+    "UNLOAD_CLUSTER_RELATED_KEY",
+    "URL_MERGE_PROCESSOR_KEY",
+    "VERBOSE_KEY",
     "VERSION_KEY",
     "WARMUP_KEY",
     "WEIGHT_KEY",
+    "WINDOW_UPDATE_RATIO_KEY",
     "ZONE_AWARE_CLUSTER",
     "ZONE_KEY",
     "MetadataType",
@@ -215,18 +297,36 @@ __all__ = [
 ACCESSLOG_KEY = "accesslog"  # "true" logs each call a provider serves.
 ACCESS_KEY_KEY = "accessKey"  # Key that signs the requests to a registry or configuration center, such as Nacos.
 ACTIVES_KEY = "actives"  # Calls of a method a consumer makes to one provider at once.
+ACCEPTS_KEY = "accepts"  # Registry protocol selection or server TCP connection limit.
+AUTH_KEY = "auth"
+AUTHENTICATOR_KEY = "authenticator"
+BUFFER_KEY = "buffer"
+KEEP_ALIVE_KEY = "keep.alive"
+VERBOSE_KEY = "verbose"
+MERGER_KEY = "merger"
+MESH_ENABLE_KEY = "mesh-enable"
+UNLOAD_CLUSTER_RELATED_KEY = "unloadClusterRelated"
+URL_MERGE_PROCESSOR_KEY = "url-merge-processor"
 APPLICATION_KEY = "application"  # Name of the application that calls or serves.
+APPLICATION_VERSION_KEY = "application.version"
 ARCHITECTURE_KEY = "architecture"  # Architecture of the application, as its owners describe it.
 ATTEMPT_FILTER_KEY = "reference.attempt-filter"  # Filters each attempt of a call runs through, separated by commas.
 BACKUP_KEY = "backup"  # Further hosts of a cluster, separated by commas.
 BROADCAST_FAIL_PERCENT_KEY = (
     "broadcast.fail.percent"  # Failures, as a percentage of the providers, that stop a broadcast.
 )
-CHECK_KEY = "check"  # "false" lets a reference start without a provider.
+CHECK_KEY = "check"  # Require this reference or center to be available at startup.
 CLIENT_KEY = "client"  # Name of the client implementation.
 CLUSTER_KEY = "cluster"
 DEPRECATED_KEY = "deprecated"  # "true" on a service or method that consumers are warned about.
 ENVIRONMENT_KEY = "environment"  # Environment the application runs in, such as "test" or "product".
+DOCUMENT_KEY = "document"
+LAYER_KEY = "layer"
+EXECUTOR_KEY = "executor"
+EXHAUSTED_LISTENERS_KEY = "threadpool.exhausted.listeners"
+EXECUTOR_MANAGEMENT_MODE_KEY = "executor-management-mode"
+QUEUES_KEY = "queues"
+THREADS_KEY = "threads"
 EXECUTES_KEY = "executes"  # Calls of a method a provider serves at once.
 FAILBACK_TASKS_KEY = "failbacktasks"  # Failed calls that may wait at once to be made again.
 FORKS_KEY = "forks"  # Providers the forking cluster calls at once.
@@ -234,18 +334,29 @@ GENERIC_KEY = "generic"  # The mode of a call that names its method without a co
 GROUP_KEY = "group"  # Part of the service identity.
 HASH_ARGUMENTS_KEY = "hash.arguments"  # Indexes of the arguments a call hashes, separated by commas.
 HASH_NODES_KEY = "hash.nodes"  # Points of each provider on the ring of consistent hashing.
+LAZY_KEY = "lazy"
 LOADBALANCE_KEY = "loadbalance"
 NAMESPACE_KEY = "namespace"  # Isolates the data of a registry or configuration center.
 ORGANIZATION_KEY = "organization"  # Organization that owns the application.
 OWNER_KEY = "owner"  # People responsible for the application, separated by commas.
 PASSWORD_KEY = "password"  # Password of a registry or configuration center, among its parameters.
+PROTOCOL_KEY = "protocol"  # Protocols a reference accepts.
 PROVIDED_BY_KEY = "provided-by"  # Applications that provide a referenced service, separated by commas.
+RECONNECT_INTERVAL_KEY = "reconnect.interval"  # Milliseconds.
+RECONNECT_KEY = "reconnect"
 REFERENCE_FILTER_KEY = "reference.filter"  # Filters of a reference, separated by commas.
+RETURN_KEY = "return"  # False sends a one-way Dubbo request.
+SENT_KEY = "sent"
 RETRIES_KEY = "retries"  # Attempts after a failed one that a call may make.
+RETRY_PERIOD_KEY = "retry-period"  # Milliseconds between metadata report attempts.
+RETRY_TIMES_KEY = "retry-times"
 ROUTER_KEY = "router"  # Routers of a reference, separated by commas.
 SECRET_KEY_KEY = "secretKey"  # Secret of "accessKey".
 SERIALIZATION_KEY = "serialization"
 SERVER_KEY = "server"  # Name of the server implementation.
+EXPORTER_LISTENER_KEY = "exporter.listener"
+LOCAL_PROTOCOL = "injvm"
+INVOKER_LISTENER_KEY = "invoker.listener"
 SERVICE_FILTER_KEY = "service.filter"  # Filters of a service, separated by commas.
 SESSION_KEY = "session"  # Milliseconds a ZooKeeper session survives without a connection.
 SHUTWAIT_KEY = "shutwait"  # Milliseconds a closing server waits for running requests.
@@ -261,6 +372,11 @@ WEIGHT_KEY = "weight"  # Share of the calls a provider takes, relative to the ot
 # Keys of the URLs that registries hold.
 CATEGORY_KEY = "category"  # "providers", "consumers", "routers" or "configurators".
 DUBBO_VERSION_KEY = "dubbo"  # Version of the Dubbo protocol model, DUBBO_VERSION.
+DUBBO_MAGIC = 0xDABB
+EXT_PROTOCOL_KEY = "ext.protocol"
+IS_EXTRA_KEY = "isExtra"
+PREFERRED_PROTOCOL_KEY = "preferred.protocol"
+DYNAMIC_KEY = "dynamic"  # A session owns the interface registration, unless false.
 INTERFACE_KEY = "interface"
 METHODS_KEY = "methods"  # Separated by commas.
 PATH_KEY = "path"  # Interface a Dubbo request calls, among its attachments.
@@ -270,12 +386,22 @@ SIDE_KEY = "side"  # "provider" or "consumer".
 TIMESTAMP_KEY = "timestamp"  # Milliseconds since the epoch when the URL was registered.
 
 # Keys of registry URLs.
+CYCLE_REPORT_INTERVAL_KEY = "cycle-report-interval"
+CYCLE_REPORT_KEY = "cycle-report"
+EMPTY_PROTECTION_TIMEOUT_KEY = "empty-protection-timeout"
+ENABLE_EMPTY_PROTECTION_KEY = "enable-empty-protection"
 EXTRA_KEYS_KEY = "extra-keys"  # Further parameters, separated by commas, that simplified URLs keep.
+FILE_CACHE_KEY = "file-cache"
+FILE_CACHE_TTL_KEY = "file-cache-ttl"
+FILE_KEY = "file"
 PREFERRED_KEY = "preferred"  # "true" on the registry whose providers a reference calls first.
 REGISTER_KEY = "register"  # "false" registers nothing with the registry.
 REGISTER_MODE_KEY = "register-mode"  # "interface", "instance" or "all".
+REPORT_DEFINITION_KEY = "report-definition"
+REPORT_METADATA_KEY = "report-metadata"
 SIMPLIFIED_KEY = "simplified"  # "true" registers URLs with only the parameters consumers need.
 SUBSCRIBE_KEY = "subscribe"  # "false" discovers no providers in the registry.
+SYNC_REPORT_KEY = "sync-report"
 ZONE_KEY = "zone"
 
 # Keys of the metadata of the application instances that registries hold.
@@ -299,6 +425,8 @@ ACK_DELAY_EXPONENT_KEY = "ack-delay-exponent"  # Of the ACK delays a QUIC endpoi
 COMPRESSOR_KEY = "compressor"  # Of the messages a caller or server sends.
 CONGESTION_CONTROL_KEY = "congestion-control"  # "cubic", "reno" or "bbr", for QUIC.
 CONNECTION_INITIAL_WINDOW_SIZE_KEY = "connection-initial-window-size"  # Bytes.
+CONNECTIONS_KEY = "connections"
+SHARE_CONNECTIONS_KEY = "shareconnections"
 CONNECT_TIMEOUT_KEY = "connect-timeout"  # Milliseconds a caller waits for a connection to be established.
 DISABLE_ACTIVE_MIGRATION_KEY = "disable-active-migration"  # "true" forbids the QUIC peer to change address.
 HEALTH_ENABLED_KEY = "health-enabled"  # "true" serves grpc.health.v1.Health.
@@ -307,10 +435,22 @@ HTTP3_KEY = "http3"
 HTTP3_ENABLED_KEY = "enabled"  # "true" serves HTTP/3 beside HTTP/2, and lets a caller use it.
 HTTP3_NEGOTIATION_KEY = "negotiation"  # "false" has a caller use HTTP/3 alone, without waiting for Alt-Svc.
 IDLE_TIMEOUT_KEY = "idle-timeout"  # Milliseconds a connection may carry nothing before it closes, 0 for none.
+INITIAL_MAX_STREAM_DATA_BIDI_LOCAL_KEY = "initial-max-stream-data-bidi-local"
+INITIAL_MAX_STREAM_DATA_BIDI_REMOTE_KEY = "initial-max-stream-data-bidi-remote"
 INITIAL_UNI_WINDOW_SIZE_KEY = "initial-uni-window-size"  # Bytes, for each QUIC unidirectional stream.
 INITIAL_WINDOW_SIZE_KEY = "initial-window-size"  # Bytes, for each stream.
 KEEP_ALIVE_INTERVAL_KEY = "keep-alive-interval"  # Milliseconds without traffic before a PING.
 KEEP_ALIVE_TIMEOUT_KEY = "keep-alive-timeout"  # Milliseconds to wait for the PING acknowledgement.
+ENABLE_PUSH_KEY = "enable-push"
+WINDOW_UPDATE_RATIO_KEY = "window-update-ratio"
+HEADER_TABLE_SIZE_KEY = "header-table-size"
+MAX_BODY_SIZE_KEY = "max-body-size"
+MAX_CHUNK_SIZE_KEY = "max-chunk-size"
+MAX_FRAME_SIZE_KEY = "max-frame-size"
+MAX_HEADER_SIZE_KEY = "max-header-size"
+MAX_INITIAL_LINE_LENGTH_KEY = "max-initial-line-length"
+MAX_RESPONSE_BODY_SIZE_KEY = "max-response-body-size"
+MAX_SEND_MESSAGE_SIZE_KEY = "max-send-message-size"
 MAX_ACK_DELAY_KEY = "max-ack-delay"  # Milliseconds a QUIC endpoint may delay an acknowledgement.
 MAX_CONCURRENT_STREAMS_KEY = "max-concurrent-streams"
 MAX_CONCURRENT_UNI_STREAMS_KEY = "max-concurrent-uni-streams"  # QUIC unidirectional streams.
@@ -319,6 +459,25 @@ MAX_RECEIVE_MESSAGE_SIZE_KEY = "max-receive-message-size"  # Bytes of the larges
 REFLECTION_ENABLED_KEY = "reflection-enabled"  # "true" serves grpc.reflection.v1 and v1alpha ServerReflection.
 # The plain HTTP settings follow REST_KEY and a dot, as in "triple.rest.enabled".
 REST_KEY = "rest"
+REST_CASE_SENSITIVE_MATCH_KEY = "case-sensitive-match"
+REST_TRAILING_SLASH_MATCH_KEY = "trailing-slash-match"
+REST_SUFFIX_PATTERN_MATCH_KEY = "suffix-pattern-match"
+REST_FORMAT_PARAMETER_NAME_KEY = "format-parameter-name"
+REST_DISALLOWED_CONTENT_TYPES_KEY = "disallowed-content-types"
+OPENAPI_CACHE_KEY = "cache"
+OPENAPI_INFO_CONTACT_NAME_KEY = "info-contact-name"
+OPENAPI_INFO_CONTACT_URL_KEY = "info-contact-url"
+OPENAPI_INFO_CONTACT_EMAIL_KEY = "info-contact-email"
+OPENAPI_EXTERNAL_DOCS_DESCRIPTION_KEY = "external-docs-description"
+OPENAPI_EXTERNAL_DOCS_URL_KEY = "external-docs-url"
+OPENAPI_GROUPS_KEY = "groups"
+OPENAPI_VERSIONS_KEY = "versions"
+OPENAPI_INTERFACES_KEY = "interfaces"
+OPENAPI_DEFAULT_HTTP_METHODS_KEY = "default-http-methods"
+OPENAPI_DEFAULT_CONSUMES_MEDIA_TYPES_KEY = "default-consumes-media-types"
+OPENAPI_DEFAULT_HTTP_STATUS_CODES_KEY = "default-http-status-codes"
+OPENAPI_NAME_STRATEGY_KEY = "name-strategy"
+OPENAPIS_KEY = "openapis"
 REST_ENABLED_KEY = "enabled"  # "true" serves methods over plain HTTP too.
 REST_DEFAULT_MAPPING_KEY = "enable-default-mapping"  # "false" serves no method on /{interface}/{method}.
 # The CORS settings follow CORS_KEY and a dot, as in "triple.rest.cors.allowed-origins".
@@ -346,6 +505,12 @@ OPENAPI_REDOC_CDN_KEY = "redoc.cdn"  # Where ReDoc is loaded from.
 # The settings that follow OPENAPI_SWAGGER_UI_KEY, other than its CDN, configure Swagger UI by their names.
 OPENAPI_SWAGGER_UI_KEY = "swagger-ui."
 TRIPLE_KEY = "triple"
+TRI_CONTENT_TYPE_KEY = "tri.content-type"
+TRI_CONTENT_TYPES_KEY = "tri.content-types"
+TRI_SERIALIZATIONS_KEY = "tri.serializations"
+TRI_HTTP_VERSION_KEY = "tri.http-version"
+TRI_HTTP1_PORT_KEY = "tri.http1.port"
+
 
 # Keys of Dubbo protocol settings.
 HEARTBEAT_KEY = "heartbeat"  # Milliseconds without reading, or without writing, before a heartbeat.

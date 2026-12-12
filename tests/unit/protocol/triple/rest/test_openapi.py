@@ -582,3 +582,28 @@ def test_the_query_parameters_of_a_message_stop_where_it_contains_itself() -> No
     parameters = _document_of(_Linked())["paths"]["/nodes"]["get"]["parameters"]
 
     assert [each["name"] for each in parameters] == ["name"]
+
+
+def test_document_caching_can_be_disabled_and_named_paths_must_be_unique():
+    openapi = _openapi("rest.openapi.enabled=true&rest.openapi.cache=false")
+    assert openapi.document() is not openapi.document()
+    with pytest.raises(ValueError, match="duplicate OpenAPI path"):
+        OpenAPI.documents(
+            URL.parse(
+                "tri://127.0.0.1:1/x?rest.openapi.enabled=true&rest.openapi.path=/docs"
+                "&rest.openapis.second.enabled=true&rest.openapis.second.path=/docs/"
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "default-http-status-codes=500,600",
+        "default-consumes-media-types=text/html",
+        "name-strategy=unknown",
+    ],
+)
+def test_openapi_rejects_unsupported_document_defaults(query):
+    with pytest.raises(ValueError, match="OpenAPI"):
+        _openapi("rest.openapi.enabled=true&rest.openapi." + query)

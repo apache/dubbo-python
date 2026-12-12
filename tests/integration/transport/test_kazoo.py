@@ -95,6 +95,18 @@ async def test_watches_resume_after_the_session_expires(connected, zookeeper):
         await _until(names, [])
 
 
+async def test_a_persistent_registration_survives_session_expiry_without_recreation(connected, zookeeper):
+    client, root = connected
+    path = f"{root}/providers/persistent"
+    async with client.keep_persistent(path, b"first"):
+        before = await anyio.to_thread.run_sync(client._kazoo.exists, path)
+        assert before.ephemeralOwner == 0
+        await _expire_session(client, zookeeper)
+        after = await anyio.to_thread.run_sync(client._kazoo.exists, path)
+        assert before.czxid == after.czxid
+    assert await client.get(path) is None
+
+
 async def test_kept_ephemeral_nodes_return_after_the_session_expires_until_their_keepers_exit(connected, zookeeper):
     client, root = connected
     kept, left = f"{root}/providers/a", f"{root}/providers/b"

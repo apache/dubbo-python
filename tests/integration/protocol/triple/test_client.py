@@ -494,3 +494,43 @@ async def test_closing_an_invoker_waits_for_its_running_calls(
 
     assert results == [StringValue(value="wait|-")]
     assert protocol._clients._shares == {}
+
+
+@pytest.mark.parametrize("limit", ["max-response-body-size", "max-send-message-size"])
+async def test_response_limits_count_encoded_bytes_and_leave_the_next_call_usable(protocol, impl, export, refer, limit):
+    echo = await refer(protocol, await export(protocol, impl, f"?triple.{limit}=6"))
+    for text in ("h", "hi"):
+        assert (await echo.say(StringValue(value=text))).value == text + "|-"
+    with pytest.raises(RpcError, match="larger than 6") as raised:
+        await echo.say(StringValue(value="hey"))
+    assert raised.value.status is Status.RESOURCE_EXHAUSTED
+    assert (await echo.say(StringValue(value="hi"))).value == "hi|-"
+
+
+async def test_the_caller_checks_each_outgoing_message_before_sending(protocol, impl, export, refer):
+    echo = await refer(protocol, await export(protocol, impl), "?triple.max-send-message-size=3")
+    with pytest.raises(RpcError, match="larger than 3") as raised:
+        await echo.say(StringValue(value="hi"))
+    assert raised.value.status is Status.RESOURCE_EXHAUSTED
+    async with echo.chat() as chat:
+        with pytest.raises(RpcError, match="larger than 3"):
+            await chat.send(StringValue(value="ab"))
+        for text in "abc":
+            await chat.send(StringValue(value=text))
+            assert (await chat.receive()).value == text.upper()
+
+
+async def test_response_limits_apply_per_stream_message(protocol, impl, export, refer):
+    echo = await refer(protocol, await export(protocol, impl, "?triple.max-response-body-size=3"))
+    async with echo.count(StringValue(value="11")) as events:
+        for i in range(10):
+            assert (await events.receive()).value == str(i)
+        with pytest.raises(RpcError, match="larger than 3") as raised:
+            await events.receive()
+        assert raised.value.status is Status.RESOURCE_EXHAUSTED
+
+
+async def test_triple_rejects_an_explicit_one_way_contract(protocol, impl, export, refer):
+    exporter = await export(protocol, impl)
+    with pytest.raises(ValueError, match="one-way"):
+        await refer(protocol, exporter, "?Say.return=false")

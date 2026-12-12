@@ -60,12 +60,14 @@ class OutgoingCall:
     """Calls made inside an `outgoing` block.
 
     Attributes:
+        content_type: Optional Triple media selection for this block.
         attachments: Attachments each call in the block sends.
         response_attachments: Attachments the last call to finish in the block
             received; empty until one finishes.
     """
 
     attachments: MultiDictProxy[str | bytes]
+    content_type: str | None = None
     response_attachments: MultiDictProxy[str | bytes] = attrs.field(factory=lambda: MultiDictProxy(MultiDict()))
 
 
@@ -73,7 +75,7 @@ class OutgoingCall:
 # HTTP fields of one connection or request, and credentials.
 _NOT_INHERITED = frozenset({
     PATH_KEY, INTERFACE_KEY, GROUP_KEY, VERSION_KEY, DUBBO_VERSION_KEY, TOKEN_KEY, TIMEOUT_KEY, "_to", "async",
-    TAG_KEY, FORCE_TAG_KEY,
+    TAG_KEY, FORCE_TAG_KEY, "signature", "ak", "timestamp", "consumer",
     "accept", "accept-charset", "accept-datetime", "accept-encoding", "accept-language",
     "access-control-request-headers", "access-control-request-method", "authorization", "cache-control",
     "connection", "content-length", "content-md5", "content-type", "cookie", "date", "dnt", "expect", "forwarded",
@@ -100,9 +102,12 @@ def incoming() -> IncomingCall:
 
 
 @contextmanager
-def outgoing(attachments: Mapping[str, str | bytes] | None = None, *, inherit: bool = True) -> Generator[OutgoingCall]:
+def outgoing(
+    attachments: Mapping[str, str | bytes] | None = None, *, inherit: bool = True, content_type: str | None = None
+) -> Generator[OutgoingCall]:
     """Add attachments to the calls made inside the block.
 
+    Pass content_type to override the Triple media type for these calls only.
     A call sends the attachments it inherits, then ``attachments``; the inner
     value wins on equal keys. Keys ending in ``-bin`` carry bytes, other keys
     printable ASCII text. A block inherits from the enclosing block or, at
@@ -121,13 +126,25 @@ def outgoing(attachments: Mapping[str, str | bytes] | None = None, *, inherit: b
     """
     merged = attachments_to_send() if inherit else MultiDict()
     merged.update(attachments or {})
-    call = OutgoingCall(attachments=MultiDictProxy(merged))
+    if content_type is not None:
+        from dubbo.protocol.media import media_type
+
+        content_type = media_type(content_type)
+    elif inherit:
+        content_type = outgoing_content_type()
+    call = OutgoingCall(attachments=MultiDictProxy(merged), content_type=content_type)
 
     token = _outgoing.set(call)
     try:
         yield call
     finally:
         _outgoing.reset(token)
+
+
+def outgoing_content_type() -> str | None:
+    """Return the local media override captured when a call starts."""
+    call = _outgoing.get()
+    return call.content_type if call is not None else None
 
 
 def attachments_to_send() -> MultiDict[str | bytes]:

@@ -19,10 +19,13 @@
 
 import asyncio
 import copy
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from typing import Any, Generic, TypeVar
 
+from dubbo.constants import LAZY_KEY, RECONNECT_INTERVAL_KEY, RECONNECT_KEY
+
 from .backoff import backoff
+from .converters import boolean, positive_milliseconds
 
 __all__ = ["Dialer"]
 
@@ -42,7 +45,19 @@ class Dialer(Generic[T]):
     attempt succeeds, it is not.
     """
 
-    def __init__(self, connect: Callable[[], Coroutine[Any, Any, T]]) -> None:
+    def __init__(
+        self, connect: Callable[[], Coroutine[Any, Any, T]], *, parameters: Mapping[str, str] | None = None
+    ) -> None:
+        parameters = parameters or {}
+        self._lazy = boolean(parameters.get(LAZY_KEY, "false"))
+        reconnect = parameters.get(RECONNECT_KEY, "true")
+        interval = parameters.get(RECONNECT_INTERVAL_KEY)
+        # Java's reconnect parameter may itself be a period in milliseconds.
+        if reconnect.isdecimal() and reconnect != "0":
+            interval = interval or reconnect
+            reconnect = "true"
+        self._reconnect = boolean(reconnect)
+        self._interval = positive_milliseconds(interval) if interval is not None else None
         self._connect = connect
         self._attempt: asyncio.Task[T] | None = None
         self._retry: asyncio.TimerHandle | None = None
@@ -51,12 +66,17 @@ class Dialer(Generic[T]):
         self._closed = False
 
     @property
+    def lazy(self) -> bool:
+        """Whether the first attempt is still waiting for a call."""
+        return self._lazy and not self._closed
+
+    @property
     def connected(self) -> bool:
         return self._connected
 
     def start(self) -> None:
         """Start an attempt in the background unless one is under way."""
-        if self._attempt is None and not self._closed:
+        if self._attempt is None and not self._closed and not self._lazy:
             self._start()
 
     async def connect(self) -> T | None:
@@ -70,6 +90,7 @@ class Dialer(Generic[T]):
         if self._closed:
             return None
 
+        self._lazy = False
         attempt = self._attempt or self._start()
 
         await asyncio.wait((attempt,))
@@ -95,11 +116,11 @@ class Dialer(Generic[T]):
             return
 
         self._connected = False
-        if self._attempt is not None:
+        if self._attempt is not None or not self._reconnect or self._lazy:
             return
         if self._retry is not None:
             self._retry.cancel()
-        self._retry = asyncio.get_running_loop().call_later(next(self._delays), self._start)
+        self._retry = asyncio.get_running_loop().call_later(self._interval or next(self._delays), self._start)
 
     def close(self) -> None:
         """Stop for good: cancel the retry pending and the attempt under way."""

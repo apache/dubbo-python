@@ -76,7 +76,10 @@ def test_a_service_becomes_a_contract_with_python_names_and_the_pb2_messages():
     assert [(file.name, file.content) for file in response.file] == [("demo/greeter_v1_dubbo.py", GOLDEN)]
 
 
-def test_the_generated_contract_defines_the_service(monkeypatch):
+@pytest.mark.parametrize(("java_package", "alias"), [("", None), ("demo", None), ("com.acme", "com.acme.Greeter")])
+def test_the_generated_contract_defines_the_service(monkeypatch, java_package, alias):
+    request = _request(*METHODS)
+    request.proto_file[1].options.java_package = java_package
     module = types.ModuleType("demo.greeter_v1_pb2")
     module.Outer = type("Outer", (), {"Inner": wrappers_pb2.StringValue})
     package = types.ModuleType("demo")
@@ -85,10 +88,11 @@ def test_the_generated_contract_defines_the_service(monkeypatch):
     monkeypatch.setitem(sys.modules, "demo.greeter_v1_pb2", module)
     namespace: dict[str, object] = {}
 
-    exec(generate(_request(*METHODS)).file[0].content, namespace)
+    exec(generate(request).file[0].content, namespace)
 
     definition = get_definition(namespace["Greeter"])
     assert definition.interface == "demo.Greeter"
+    assert definition.java_interface == alias
     assert [(method.name, method.rpc_type) for method in definition.methods] == [
         ("SayHello", RpcType.UNARY),
         ("LotsOfReplies", RpcType.SERVER_STREAM),

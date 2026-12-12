@@ -128,6 +128,14 @@ def test_streaming_methods_need_one_request_parameter():
         Method(name="m", rpc_type=RpcType.SERVER_STREAM, request=(), response=int)
 
 
+def test_a_name_alone_cannot_choose_an_overload():
+    methods = [Method(name="find", request=kind, response=str) for kind in (str, int)]
+    service = Service(interface="Users", methods=methods)
+
+    with pytest.raises(KeyError, match=r"find.*overloaded"):
+        service.method("find")
+
+
 def test_service_definitions_reject_duplicate_method_names():
     method = Method(name="m", request=(), response=None)
 

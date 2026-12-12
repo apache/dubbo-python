@@ -27,6 +27,7 @@ from google.protobuf.wrappers_pb2 import StringValue
 
 import dubbo
 from dubbo import HTTPError, Result, RpcError, Status
+from dubbo.config import OpenAPIConfig, ProtocolConfig, RestConfig, ServiceConfig, TripleConfig
 from dubbo.filter import chain_filters
 from dubbo.protocol.triple import TripleProtocol
 from dubbo.rpc.client import proxy
@@ -921,3 +922,110 @@ async def test_a_method_plain_http_cannot_carry_answers_501_with_why_and_is_stil
     assert status == 501
     assert "from the body alone" in json.loads(body)["detail"]
     assert await queried.say(StringValue(value="x")) == StringValue(value="X")
+
+
+async def test_http_body_limits_are_independent_of_grpc_and_apply_to_the_encoded_json(protocol, impl, export, call):
+    query = "?triple.rest.enabled=true&triple.max-receive-message-size=1&triple.max-body-size=6&triple.max-response-body-size=6"
+    exporter = await export(protocol, impl, query)
+    headers = ((b"content-type", b"application/json"),)
+    for text, expected in [(b'"a"', 200), (b'"ab"', 200), (b'"abc"', 500), (b'"abcde"', 413), (b'"ab"', 200)]:
+        status, _, body = await call(exporter.url.port, b"POST", b"/test.Echo/Say", text, headers)
+        assert status == expected
+        assert len(body) <= 6
+
+
+async def test_the_http1_request_line_limit_counts_the_method_spaces_and_version(protocol, impl, export):
+    target = b"/test.Echo/Say"
+    limit = len(b"POST " + target + b" HTTP/1.1")
+    exporter = await export(
+        protocol, impl, f"?triple.rest.enabled=true&triple.max-initial-line-length={limit}&triple.max-chunk-size=2"
+    )
+    headers = ((b"content-type", b"application/json"),)
+    for path, expected in [(target, 200), (target + b"?", 414)]:
+        status, _, _ = await _h1(exporter.url.port, b"POST", path, b'"ok"', headers)
+        assert status == expected
+
+
+async def test_rest_matching_content_rules_and_grouped_documents(call):
+    public = OpenAPIConfig(
+        enabled=True,
+        groups=("blue",),
+        versions=("1",),
+        cache=False,
+        info_contact_name="Users",
+        default_http_status_codes=("200", "400", "422", "500"),
+        name_strategy="default",
+        default_consumes_media_types=("application/json", "application/vnd.orders+json"),
+        external_docs_url="https://example.org",
+        default_http_methods=("GET", "POST"),
+    )
+    hidden = OpenAPIConfig(enabled=True, groups=("red",), info_title="Other API")
+    rest = RestConfig(
+        enabled=True,
+        case_sensitive_match=False,
+        trailing_slash_match=False,
+        suffix_pattern_match=True,
+        format_parameter_name="format",
+        disallowed_content_types=("text/html",),
+        openapis={"public": public, "other": hidden},
+    )
+    server = dubbo.Dubbo(
+        protocols={
+            "tri": ProtocolConfig(port=0, host="127.0.0.1", triple=TripleConfig(rest=rest), serialization="hessian2")
+        }
+    )
+    server.export(UsersImpl(), config=ServiceConfig(group="blue", version="1"))
+    async with server:
+        port = server.exported_urls[0].port
+        target = b"/TEST.users/GREET.json?name=Alice"
+        status, _, body = await call(port, b"GET", target + b"&format=json")
+        assert (status, json.loads(body)) == (200, "hi Alice")
+        assert (await call(port, b"GET", target + b"&format=xml"))[0] == 406
+        assert (await call(port, b"GET", b"/test.Users/greet/?name=Alice"))[0] == 404
+        assert (await call(port, b"GET", target, headers=((b"content-type", b"TEXT/html; charset=UTF-8"),)))[0] == 415
+        status, _, body = await call(port, b"GET", b"/dubbo/openapi/public/openapi.json")
+        assert status == 200
+        page = json.loads(body)
+        assert set(page["paths"]["/test.Users/greet"]) == {"get", "post"}
+        operation = page["paths"]["/test.Users/greet"]["post"]
+        assert operation["operationId"].startswith("greet")
+        assert set(operation["responses"]) == {"200", "400", "422", "500"}
+        assert operation["responses"]["422"]["description"] == "Validation Error"
+        assert set(page["paths"]["/test.Users/tally"]["post"]["requestBody"]["content"]) == {
+            "application/json",
+            "application/vnd.orders+json",
+        }
+        assert page["externalDocs"] == {"url": "https://example.org"}
+        assert page["info"]["contact"] == {"name": "Users"}
+        other = json.loads((await call(port, b"GET", b"/dubbo/openapi/other/openapi.json"))[2])
+        assert other["info"]["title"] == "Other API"
+        assert other["paths"] == {}
+        assert (await call(port, b"GET", b"/dubbo/openapi/openapi.json"))[0] == 404
+
+
+@pytest.mark.parametrize(
+    ("content_type", "extra", "body", "expected"),
+    [
+        (b"application/json", ((b"accept", b"*/*, application/json;q=0"),), b'"hi"', 406),
+        (b"application/json", ((b"content-type", b"application/json"),), b'"hi"', 415),
+        (b"application/json;charset=utf-16", (), b'"hi"', 415),
+        (b"application/proto;charset=utf8", (), b"wrong", 415),
+        (b"application/json", ((b"content-encoding", b"gzip"),), b'"hi"', 415),
+        (b"application/json", ((b"tri-service-timeout", b"0"),), b'"hi"', 400),
+        (b"application/proto", (), b"not-protobuf", 400),
+        (b"application/json", (), b"bad-json", 400),
+        (b"application/json", ((b"tri-service-timeout", b"25"),), b'"sleep"', 504),
+    ],
+)
+async def test_explicit_http_media_validation_precedes_dispatch(
+    protocol, impl, export, call, content_type, extra, body, expected
+):
+    exporter = await export(protocol, impl, "?tri.content-types=application/grpc,application/json,application/proto")
+    status, _, _ = await call(
+        exporter.url.port, b"POST", b"/test.Echo/Say", body, headers=((b"content-type", content_type), *extra)
+    )
+    assert status == expected
+    if expected == 504:
+        assert impl.cancelled.is_set()
+    else:
+        assert impl.peer is None

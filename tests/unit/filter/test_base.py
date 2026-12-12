@@ -157,3 +157,40 @@ async def test_a_filter_can_answer_without_calling_the_next_invoker(ending, call
     result = await chain_filters(end, [Answer()]).invoke(call())
 
     assert (result, end.calls) == (Result(value="cached"), [])
+
+
+def test_named_filters_can_surround_the_defaults_and_remove_inherited_names(isolated_extensions, url):
+    class Named:
+        def __init__(self, url):
+            pass
+
+    class Second(Named):
+        pass
+
+    extensions.register(Filter, "outer", Named)
+    extensions.register(Filter, "inner", Second)
+    configured = url.update_parameters(
+        {"service.filter": "outer,missing,default,inner,-missing,outer", "accesslog": "true"}
+    )
+    assert [type(f) for f in create_service_filters(configured)] == [Named, AccessLogFilter, Second]
+
+
+@pytest.mark.parametrize("names", ["named,default", "named,-default"])
+async def test_named_filters_cannot_short_circuit_authentication_or_capacity(
+    names, isolated_extensions, url, ending, call
+):
+    class Answer:
+        def __init__(self, url):
+            pass
+
+        async def invoke(self, call_next, invocation):
+            return Result(value="local")
+
+    extensions.register(Filter, "named", Answer)
+    configured = url.update_parameters(
+        {"token": "required", "service.filter": names, "accesslog": "true", "threads": "1"}
+    )
+    filters = create_service_filters(configured)
+    assert isinstance(filters[0], TokenFilter)
+    assert any(isinstance(f, AccessLogFilter) for f in filters) == ("-default" not in names)
+    assert (await chain_filters(ending(Result()), filters).invoke(call())).error.status.name == "PERMISSION_DENIED"

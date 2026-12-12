@@ -21,10 +21,18 @@ import asyncio
 import logging
 from typing import Self
 
-from dubbo.constants import CLIENT_KEY, HTTP3_ENABLED_KEY, HTTP3_KEY, HTTP3_NEGOTIATION_KEY, SSL_ENABLED_KEY
+from dubbo.constants import (
+    CLIENT_KEY,
+    HTTP3_ENABLED_KEY,
+    HTTP3_KEY,
+    HTTP3_NEGOTIATION_KEY,
+    SSL_ENABLED_KEY,
+    TRI_HTTP_VERSION_KEY,
+)
 from dubbo.exceptions import RpcError, Status
 from dubbo.extension import ExtensionError, Resource, extensions
 from dubbo.transport.http.alt_svc import AltService, parse_alt_svc
+from dubbo.transport.http.h1 import H1Client
 from dubbo.transport.http.h2 import H2Client
 from dubbo.transport.http.h3 import H3Client, H3ConnectionError
 from dubbo.url import URL
@@ -83,7 +91,15 @@ class TripleClient(Resource):
 
         # The client every call falls back on: HTTP/3 when it is used alone, else HTTP/2.
         self._primary: H2Client | H3Client
-        if enabled and not negotiation:
+        self.http1: H1Client | None = None
+        version = url.parameters.get(TRI_HTTP_VERSION_KEY, "2")
+        if version not in ("2", "1.1"):
+            raise ValueError("Triple HTTP version must be 1.1 or 2")
+        if version == "1.1":
+            if enabled:
+                raise ValueError("HTTP/1.1 cannot negotiate HTTP/3")
+            self.http1 = extensions.get(H1Client, self._name)(url)
+        elif enabled and not negotiation:
             self._primary = extensions.get(H3Client, self._name)(http3_url(url))
         else:
             self._primary = extensions.get(H2Client, self._name)(url)
@@ -107,6 +123,8 @@ class TripleClient(Resource):
     @property
     def available(self) -> bool:
         """Whether a connection to the server is established now."""
+        if self.http1 is not None:
+            return not self._closed
         h3 = self._h3
         return (h3 is not None and h3.available) or self._primary.available
 
@@ -118,6 +136,8 @@ class TripleClient(Resource):
             H2Error: The HTTP/2 stream could not be opened.
             H3Error: The HTTP/3 stream could not be opened.
         """
+        if self.http1 is not None:
+            raise RpcError(Status.INVALID_ARGUMENT, "gRPC requires HTTP/2 or HTTP/3")
         try:
             return await self._open_stream(headers, end_stream)
         except RuntimeError:
@@ -159,6 +179,9 @@ class TripleClient(Resource):
 
     async def aclose(self) -> None:
         self._closed = True
+        if self.http1 is not None:
+            await self.http1.aclose()
+            return
         connecting = self._connecting
         self._drop_h3()
         draining = tuple(self._draining.items())
@@ -174,7 +197,10 @@ class TripleClient(Resource):
             await self._primary.aclose()
 
     async def __aenter__(self) -> Self:
-        await self._primary.__aenter__()
+        if self.http1 is not None:
+            await self.http1.__aenter__()
+        else:
+            await self._primary.__aenter__()
         return self
 
     async def _open_stream(self, headers: Headers, end_stream: bool) -> HttpClientStream:

@@ -22,9 +22,26 @@ from typing import Self
 import attrs
 
 from dubbo.compression import Compressor
-from dubbo.constants import DEFAULT_MAX_RECEIVE_MESSAGE_SIZE, MAX_RECEIVE_MESSAGE_SIZE_KEY, SHUTWAIT_KEY, TRIPLE_KEY
+from dubbo.constants import (
+    ACCEPTS_KEY,
+    CONNECT_TIMEOUT_KEY,
+    DEFAULT_MAX_RECEIVE_MESSAGE_SIZE,
+    KEEP_ALIVE_KEY,
+    LAZY_KEY,
+    MAX_BODY_SIZE_KEY,
+    MAX_RECEIVE_MESSAGE_SIZE_KEY,
+    MAX_RESPONSE_BODY_SIZE_KEY,
+    MAX_SEND_MESSAGE_SIZE_KEY,
+    RECONNECT_INTERVAL_KEY,
+    RECONNECT_KEY,
+    SHUTWAIT_KEY,
+    TRI_HTTP_VERSION_KEY,
+    TRIPLE_KEY,
+    VERBOSE_KEY,
+)
 from dubbo.transport.tls import TLS_KEYS
 from dubbo.url import URL
+from dubbo.utils.converters import boolean
 
 from .compression import Compressors
 
@@ -32,14 +49,26 @@ __all__ = ["TripleSettings", "transport_url"]
 
 _PREFIX = f"{TRIPLE_KEY}."
 # The parameters besides the Triple settings that the HTTP/2 server or client reads.
-_TRANSPORT_KEYS = frozenset({*TLS_KEYS, SHUTWAIT_KEY})
+_TRANSPORT_KEYS = frozenset(
+    {
+        *TLS_KEYS,
+        TRI_HTTP_VERSION_KEY,
+        KEEP_ALIVE_KEY,
+        ACCEPTS_KEY,
+        SHUTWAIT_KEY,
+        CONNECT_TIMEOUT_KEY,
+        LAZY_KEY,
+        RECONNECT_KEY,
+        RECONNECT_INTERVAL_KEY,
+    }
+)
 
 
 def transport_url(url: URL) -> URL:
     """Return the URL of the server or connection that ``url`` is served or called over.
 
     It keeps the protocol, address and attributes of ``url``, the TLS
-    parameters and ``shutwait``, and the Triple settings, the parameters
+    parameters, connection policy, ``shutwait``, and the Triple settings, the parameters
     after ``triple.``, without the prefix: those the protocol reads, such as
     ``compressor``, ``health-enabled`` and ``client``, and those of the
     HTTP/2 implementation, such as ``max-concurrent-streams``.
@@ -57,6 +86,9 @@ class TripleSettings:
     Attributes:
         max_message_size: Bytes of the largest message received, which
             ``max-receive-message-size`` sets, 4 MiB when absent.
+        max_body_size: Bytes per plain HTTP request.
+        max_response_body_size: Bytes per response body, if bounded.
+        max_send_message_size: Bytes per outgoing gRPC message, if bounded.
         compressors: The compressors a peer's encoding may name.
         encoding: The encoding the ``compressor`` parameter names, identity
             when absent.
@@ -64,9 +96,13 @@ class TripleSettings:
     """
 
     max_message_size: int
+    max_body_size: int
+    max_response_body_size: int | None
+    max_send_message_size: int | None
     compressors: Compressors
     encoding: bytes
     compressor: Compressor | None
+    verbose: bool = False
 
     @classmethod
     def from_url(cls, url: URL) -> Self:
@@ -76,9 +112,27 @@ class TripleSettings:
             ValueError: A parameter is invalid, or names no installed compressor.
         """
         size = url.get_parameter(MAX_RECEIVE_MESSAGE_SIZE_KEY, int, DEFAULT_MAX_RECEIVE_MESSAGE_SIZE)
-        if size <= 0:
-            raise ValueError(f"URL parameter {MAX_RECEIVE_MESSAGE_SIZE_KEY!r} must be positive")
+        body = url.get_parameter(MAX_BODY_SIZE_KEY, int, size)
+        response = url.get_parameter(MAX_RESPONSE_BODY_SIZE_KEY, int, None)
+        send = url.get_parameter(MAX_SEND_MESSAGE_SIZE_KEY, int, None)
+        for key, limit in (
+            (MAX_RECEIVE_MESSAGE_SIZE_KEY, size),
+            (MAX_BODY_SIZE_KEY, body),
+            (MAX_RESPONSE_BODY_SIZE_KEY, response),
+            (MAX_SEND_MESSAGE_SIZE_KEY, send),
+        ):
+            if limit is not None and limit <= 0:
+                raise ValueError(f"URL parameter {key!r} must be positive")
 
         compressors = Compressors(url)
         encoding, compressor = compressors.configured()
-        return cls(max_message_size=size, compressors=compressors, encoding=encoding, compressor=compressor)
+        return cls(
+            max_message_size=size,
+            max_body_size=body,
+            max_response_body_size=response,
+            max_send_message_size=send,
+            compressors=compressors,
+            encoding=encoding,
+            compressor=compressor,
+            verbose=url.get_parameter(VERBOSE_KEY, boolean, False),
+        )

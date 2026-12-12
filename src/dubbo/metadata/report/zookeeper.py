@@ -24,7 +24,8 @@ from dubbo.transport import zookeeper
 from dubbo.url import URL
 from dubbo.utils.converters import comma_separated
 
-from ..info import MetadataInfo
+from ..definition import ServiceDefinition
+from ..info import MetadataInfo, reported_metadata
 from .base import MetadataReport
 
 __all__ = ["ZookeeperMetadataReport"]
@@ -46,6 +47,10 @@ class ZookeeperMetadataReport(MetadataReport):
         self._root = "/" + url.parameters.get(GROUP_KEY, DEFAULT_ROOT).removeprefix("/")
         self._client: zookeeper.ZookeeperClient | None = None
 
+    async def publish_service_definition(self, definition: ServiceDefinition) -> None:
+        content = definition.content.encode()
+        await self._connected().update(f"{self._root}/{definition.path}", lambda old: content)
+
     async def publish_app_metadata(self, metadata: MetadataInfo) -> None:
         client = self._connected()
 
@@ -56,7 +61,7 @@ class ZookeeperMetadataReport(MetadataReport):
         client = self._connected()
 
         data = await client.get(self._metadata_path(app, revision))
-        return MetadataInfo.from_json(data.decode()) if data else None
+        return reported_metadata(data.decode(), app, revision) if data else None
 
     async def register_service_app_mapping(self, interface: str, app: str) -> None:
         client = self._connected()

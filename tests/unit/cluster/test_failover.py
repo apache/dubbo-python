@@ -17,6 +17,7 @@
 
 from collections.abc import Sequence
 
+import anyio
 import attrs
 import pytest
 
@@ -135,3 +136,24 @@ async def test_a_sticky_failover_call_stays_with_the_provider_that_answered_afte
             await cluster.invoke(call)
 
     assert (down.calls, up.calls) == (1, 2)
+
+
+async def test_failover_does_not_restart_the_callers_deadline_on_retry(open_cluster, call, unavailable):
+    budgets = []
+
+    class Slow(Invoker):
+        url = URL.parse("tri://127.0.0.1:50051/test.Greeter")
+
+        async def invoke(self, invocation):
+            budgets.append(anyio.current_effective_deadline() - anyio.current_time())
+            await anyio.sleep(0.08)
+            return unavailable
+
+        async def aclose(self):
+            pass
+
+    async with open_cluster("failover", Slow(), query="retries=2") as cluster:
+        with anyio.move_on_after(0.125) as caller:
+            await cluster.invoke(call)
+        assert caller.cancelled_caught
+        assert budgets == pytest.approx([0.125, 0.045])

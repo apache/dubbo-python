@@ -44,14 +44,15 @@ async def test_users_of_one_connection_share_a_client_of_each_kind_within_an_app
 
         naming = await get_nacos_naming_client(url)
         assert await get_nacos_naming_client(url.replace(path="x")) is naming
-        assert await get_nacos_naming_client(url.update_parameters({"timeout": "30000"})) is naming
+        longer = url.update_parameters({"timeout": "30000"})
+        assert await get_nacos_naming_client(longer) is not naming
         assert await get_nacos_naming_client(url.replace(port=None)) is naming
         config = await get_nacos_config_client(url)
         assert config is not naming
         assert await get_nacos_config_client(other) is not config
         assert closed == []
 
-    assert [url for url, _ in opened] == [url, url, other]
+    assert [url for url, _ in opened] == [url, longer, url, other]
     assert set(closed) == {client for _, client in opened}
 
 

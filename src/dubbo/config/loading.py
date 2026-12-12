@@ -79,7 +79,11 @@ async def load_config(
         config = structure_config(cast(ConfigData, center), ConfigCenterConfig, path="config.config_center")
     elif (config := _registry_as_config_center(local)) is not None:
         derived = {"config_center": cast(ConfigData, unstructure_config(config))}
-    remote = {} if config is None else await _read_config_center(config, scope)
+    remote: ConfigData = {}
+    if config is not None:
+        application = local.get("application")
+        name = application.get("name") if isinstance(application, Mapping) else None
+        remote = await _read_config_center(config, scope, name if isinstance(name, str) else None)
 
     return structure_config(_merged(derived, *files, remote, env, code), DubboConfig)
 
@@ -136,8 +140,10 @@ def _read_source(source: ConfigSource) -> ConfigData:
     return cast(ConfigData, source) if isinstance(source, Mapping) else _read_file(source)
 
 
-async def _read_config_center(config: ConfigCenterConfig, scope: ApplicationScope) -> ConfigData:
-    """Read the configuration stored under ``config_file`` in ``group``.
+async def _read_config_center(
+    config: ConfigCenterConfig, scope: ApplicationScope, application: str | None
+) -> ConfigData:
+    """Read the global entry and overlay the application's entry on it.
 
     The configuration center is the one the application of ``scope``
     shares, which stays open until the application stops.
@@ -156,12 +162,14 @@ async def _read_config_center(config: ConfigCenterConfig, scope: ApplicationScop
     url = config.to_url().replace(attributes={APPLICATION_SCOPE: scope})
     key = config.config_file or DEFAULT_CONFIG_CENTER_FILE
     group = config.group or DEFAULT_CONFIG_CENTER_GROUP
-    parser = _parser(key, config.format)
+    entries = [(group, key)]
+    if application and (application, config.app_config_file or key) != entries[0]:
+        entries.append((application, config.app_config_file or key))
+    readers = [(group, key, _parser(key, config.format)) for group, key in entries]
     check = DEFAULT_CONFIG_CENTER_CHECK if config.check is None else config.check
 
     try:
         center = await (await get_config_watches(url)).center()
-        text = await center.get(key, group=group)
     # A missing implementation is a configuration mistake, which check does not excuse.
     except ExtensionError as error:
         raise ConfigReadError(f"cannot load configuration center {url.protocol!r} for {url}") from error
@@ -172,6 +180,27 @@ async def _read_config_center(config: ConfigCenterConfig, scope: ApplicationScop
         _logger.warning("Starting without configuration center %s", url, exc_info=True)
         return {}
 
+    result: dict[str, object] = {}
+    failures = 0
+    for group, key, parser in readers:
+        try:
+            text = await center.get(key, group=group)
+        except Exception as error:
+            if check:
+                raise ConfigReadError(f"cannot read configuration center {url}, {key!r} in group {group!r}") from error
+            failures += 1
+            if failures == len(readers):
+                _logger.warning("Starting without configuration center %s", url, exc_info=True)
+            else:
+                _logger.warning(
+                    "Cannot read %s in group %s from %s, skipping this entry", key, group, url, exc_info=True
+                )
+            continue
+        merge(result, _parse_entry(text, parser, key, group))
+    return result
+
+
+def _parse_entry(text: str | None, parser: ConfigParser, key: str, group: str) -> ConfigData:
     if text is None or not text.strip():
         return {}
 

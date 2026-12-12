@@ -25,7 +25,7 @@ from dubbo.url import service_key
 from dubbo.utils import freeze_mapping
 from dubbo.utils.json import dump_json, load_json
 
-__all__ = ["EMPTY_REVISION", "MetadataInfo", "ServiceInfo"]
+__all__ = ["EMPTY_REVISION", "MetadataInfo", "ServiceInfo", "reported_metadata"]
 
 # The revision of an application that serves no service.
 EMPTY_REVISION = "0"
@@ -95,12 +95,8 @@ class MetadataInfo:
         Raises:
             ValueError: The text is not such JSON.
         """
-        try:
-            data = load_json(text)
-            services = [_parse_service(item) for item in data.get("services", {}).values()]
-            return cls.from_services(str(data["app"]), services)
-        except (AttributeError, KeyError, TypeError, ValueError) as error:
-            raise ValueError(f"invalid metadata JSON: {error}") from None
+        app, _, services = _parse_metadata(text)
+        return cls.from_services(app, services)
 
     @property
     def revision(self) -> str:
@@ -119,6 +115,24 @@ class MetadataInfo:
         """Return the JSON a registry stores for ``remote`` metadata."""
         services = {key: _service_json(service) for key, service in self.services.items()}
         return dump_json({"app": self.app, "revision": self.revision, "services": services})
+
+
+def reported_metadata(text: str, app: str, revision: str) -> MetadataInfo:
+    """Read one report entry, checking its declared identity before using the service addresses."""
+    name, reported, services = _parse_metadata(text)
+    # Java and Python may hash different sets of parameters. Compare the reported revision as an opaque string.
+    if app != name or (reported and reported != revision):
+        raise ValueError("the metadata belongs to another application or revision")
+    return MetadataInfo.from_services(name, services)
+
+
+def _parse_metadata(text: str) -> tuple[str, str | None, list[ServiceInfo]]:
+    try:
+        data = load_json(text)
+        services = [_parse_service(item) for item in data.get("services", {}).values()]
+        return str(data["app"]), data.get("revision"), services
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"invalid metadata JSON: {error}") from None
 
 
 def _service_json(service: ServiceInfo) -> dict[str, Any]:

@@ -264,7 +264,48 @@ async def test_remote_configuration_ranks_between_sources_and_environment(config
     consumer = config.consumer
     assert (consumer.timeout, consumer.check) == (2, False)
     assert (consumer.group, consumer.version) == ("env", "code")
+    assert config_store.reads == [ENTRY, ("orders", "dubbo.yaml")]
+
+
+async def test_the_application_group_overrides_global_settings_below_environment_and_code(config_store, monkeypatch):
+    config_store.entries[ENTRY] = "consumer: {timeout: 3, retries: 1, sticky: true}"
+    config_store.entries["orders", "local.json"] = '{"consumer": {"timeout": 0.25, "sticky": false, "group": "a"}}'
+    monkeypatch.setenv("CENTER_TEST__CONSUMER__GROUP", "env")
+
+    config = await _configure(
+        CENTER,
+        {"config_center": {"app_config_file": "local.json"}},
+        consumer=ConsumerConfig(timeout=1),
+        env_prefix="CENTER_TEST__",
+    )
+
+    assert config.consumer == ConsumerConfig(timeout=1, retries=1, sticky=False, group="env")
+    assert config_store.reads == [ENTRY, ("orders", "local.json")]
+
+
+@pytest.mark.parametrize("failed", [ENTRY, ("orders", "dubbo.yaml")])
+async def test_an_optional_center_keeps_the_other_group_when_one_read_fails(config_store, failed):
+    config_store.entries[ENTRY] = "consumer: {timeout: 2}"
+    config_store.entries["orders", "dubbo.yaml"] = "consumer: {timeout: 4}"
+    config_store.errors[failed] = ConnectionError("offline")
+
+    with pytest.raises(ConfigReadError, match=failed[0]):
+        await _configure(CENTER)
+    config = await _configure(CENTER, {"config_center": {"check": False}})
+    assert config.consumer.timeout == (4 if failed == ENTRY else 2)
+
+
+async def test_an_application_named_like_the_global_group_reads_a_shared_key_once(config_store):
+    await _configure(CENTER, {"application": {"name": "dubbo"}})
+
     assert config_store.reads == [ENTRY]
+
+
+async def test_an_invalid_application_entry_fails_even_if_the_connection_is_unchecked(config_store):
+    config_store.entries["orders", "dubbo.yaml"] = "consumer: ["
+
+    with pytest.raises(ConfigParseError, match="group 'orders'"):
+        await _configure(CENTER, {"config_center": {"check": False}})
 
 
 async def test_remote_configuration_completes_the_local_configuration(config_store):
@@ -296,7 +337,7 @@ async def test_config_center_merges_from_every_local_layer(config_store, monkeyp
     assert config.config_center == ConfigCenterConfig(
         address="memory://code", namespace="prod", group="shared", timeout=5, parameters={"cluster": "east"}
     )
-    assert config_store.reads == [("shared", "dubbo.yaml")]
+    assert config_store.reads == [("shared", "dubbo.yaml"), ("orders", "dubbo.yaml")]
 
 
 async def test_implementation_receives_the_url_with_the_application_scope(config_store):
@@ -438,7 +479,7 @@ async def test_without_a_config_center_the_first_registry_of_a_kind_that_can_ser
         timeout=1.5,
         parameters={"backup": "b:2", "session": "60000", "x": "y"},
     )
-    assert (config.consumer.timeout, config_store.reads) == (2, [("prod", "dubbo.yaml")])
+    assert (config.consumer.timeout, config_store.reads) == (2, [("prod", "dubbo.yaml"), ("orders", "dubbo.yaml")])
     assert config.registries["memory"].use_as_config_center is None
 
 

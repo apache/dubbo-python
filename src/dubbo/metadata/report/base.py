@@ -20,10 +20,12 @@ from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from typing import Self, cast
 
+from dubbo.config.exceptions import ConfigError
 from dubbo.extension import Resource, extension_point
 from dubbo.extension.scope import share_extension
 from dubbo.url import METADATA_REPORT_URL, URL
 
+from ..definition import ServiceDefinition
 from ..info import MetadataInfo
 
 __all__ = ["MetadataReport", "get_metadata_report"]
@@ -62,6 +64,10 @@ class MetadataReport(Resource, typing.Protocol):
 
     def __init__(self, url: URL) -> None:
         self.url = url
+
+    async def publish_service_definition(self, definition: ServiceDefinition) -> None:
+        """Update the provider method signatures, if supported by this report."""
+        raise NotImplementedError("the metadata report does not support service definitions")
 
     async def publish_app_metadata(self, metadata: MetadataInfo) -> None:
         """Store ``metadata`` under its application and revision, unless it is stored already."""
@@ -110,8 +116,15 @@ async def get_metadata_report(registry: URL) -> MetadataReport:
     first use and disconnects it when it stops.
 
     Raises:
+        ConfigError: Reusing the registry was disabled without selecting
+            a metadata center for application-level discovery.
         ExtensionError: No implementation has the scheme of its URL.
         RuntimeError: Its URL belongs to no running application.
     """
-    url = cast(URL, registry.attributes.get(METADATA_REPORT_URL, registry))
+    url = cast(URL | None, registry.attributes.get(METADATA_REPORT_URL, registry))
+    if url is None:
+        raise ConfigError(
+            f"instance discovery at {registry.protocol}://{registry.address} needs a metadata center, "
+            "set metadata_report or enable use_as_metadata_center"
+        )
     return await share_extension(MetadataReport, url)

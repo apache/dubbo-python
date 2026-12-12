@@ -26,16 +26,20 @@ from dubbo.constants import (
     DEFAULT_JAVA_SERIALIZATION,
     GENERIC_KEY,
     GROUP_KEY,
+    RETURN_KEY,
     SERIALIZATION_KEY,
     SSL_ENABLED_KEY,
     TOKEN_KEY,
+    TRI_CONTENT_TYPE_KEY,
+    TRI_HTTP_VERSION_KEY,
     VERSION_KEY,
 )
 from dubbo.exceptions import RpcError, Status
 from dubbo.extension import ExtensionError
 from dubbo.protocol.generic import GENERIC_INVOKE, invoke_arguments
+from dubbo.protocol.media import PROTO, accepts, is_http, media_header, media_type, parse_media
 from dubbo.protocol.served import ClientPool, PooledInvoker, call_within
-from dubbo.rpc.definition import Method, RpcType, Service
+from dubbo.rpc.definition import DispatchKey, Method, RpcType, Service, method_key
 from dubbo.rpc.invocation import Invocation, Result, method_timeout
 from dubbo.serialization import JavaSerialization, Serialization, get_java_serialization
 from dubbo.transport.http.headers import HttpHeader
@@ -44,10 +48,12 @@ from dubbo.utils.converters import boolean
 from dubbo.utils.release import RELEASE
 
 from .connection import TripleClient
+from .formats import messages_for
 from .grpc import GrpcMethod
 from .grpc.headers import GrpcHeader, content_type
 from .headers import TripleHeader
 from .messages import GrpcMessages, grpc_messages
+from .rest.client import HttpMethod
 from .settings import TripleSettings, transport_url
 from .streams import Headers
 
@@ -96,14 +102,18 @@ class TripleInvoker(PooledInvoker[TripleClient]):
         self,
         url: URL,
         definition: Service,
-        client: TripleClient,
+        connections: tuple[TripleClient, ...],
         serialization: Serialization,
-        messages: Mapping[str, GrpcMessages],
+        messages: Mapping[DispatchKey, GrpcMessages],
         clients: ClientPool[TripleClient],
     ) -> None:
         """``messages`` tells how the values of each method of ``definition`` travel in ``serialization``."""
+        if not url.get_parameter(RETURN_KEY, boolean, True) or not all(
+            url.get_method_parameters(RETURN_KEY, boolean).values()
+        ):
+            raise ValueError("one-way calls require the dubbo protocol")
         self._url = url
-        self._interface = definition.interface
+        self._path = url.path or definition.interface
         self._serialization = serialization
         self._settings = settings = TripleSettings.from_url(transport_url(url))
         scheme = b"https" if url.get_parameter(SSL_ENABLED_KEY, boolean, False) else b"http"
@@ -122,7 +132,14 @@ class TripleInvoker(PooledInvoker[TripleClient]):
             *((name, url.parameters[key].encode()) for name, key in _PARAMETER_HEADERS if url.parameters.get(key)),
         )
 
-        self._methods = {method.name: self._grpc_method(method, messages[method.name]) for method in definition.methods}
+        self._definition = definition
+        self._media = url.get_parameter(TRI_CONTENT_TYPE_KEY, media_type, None)
+        self._method_media = url.get_method_parameters(TRI_CONTENT_TYPE_KEY, media_type)
+        self._formats: dict[tuple[DispatchKey, str], GrpcMethod | HttpMethod] = {}
+        self._methods = {}
+        for method in definition.methods:
+            key = method_key(definition, method.name, method)
+            self._methods[key] = self._grpc_method(method, messages[key])
         self._generic: tuple[GrpcMethod, JavaSerialization] | None = None
         self._timeouts = {
             method.name: method_timeout(url, method.name)
@@ -130,18 +147,25 @@ class TripleInvoker(PooledInvoker[TripleClient]):
             if method.rpc_type is RpcType.UNARY
         }
         self._token = url.parameters.get(TOKEN_KEY)
-        super().__init__(url, client, clients)
+        super().__init__(url, connections, clients)
 
     @property
     def url(self) -> URL:
         return self._url
 
-    @property
-    def available(self) -> bool:
-        return not self._closed and self._client.available
-
     async def invoke(self, invocation: Invocation) -> Result:
+        media = invocation.content_type or self._method_media.get(invocation.method, self._media)
+        method: GrpcMethod | HttpMethod
+        if media is not None:
+            try:
+                invocation = _checked(invocation, media)
+            except ValueError as error:
+                return Result(error=RpcError(Status.INVALID_ARGUMENT, str(error)))
+        if self._url.parameters.get(TRI_HTTP_VERSION_KEY) == "1.1" and (media is None or not is_http(media)):
+            return Result(error=RpcError(Status.INVALID_ARGUMENT, "HTTP/1.1 requires a unary HTTP content type"))
         if invocation.generic is not None:
+            if media not in (None, PROTO):
+                return Result(error=RpcError(Status.INVALID_ARGUMENT, "generic calls use the legacy gRPC Wrapper"))
             try:
                 method, serialization = self._generic_method()
                 arguments = invoke_arguments(serialization, invocation.definition, invocation.arguments)
@@ -152,10 +176,16 @@ class TripleInvoker(PooledInvoker[TripleClient]):
                 return Result(error=RpcError(Status.UNIMPLEMENTED, message))
             timeout = method_timeout(self._url, invocation.method)
         else:
-            known = self._methods.get(invocation.method)
+            key = method_key(self._definition, invocation.method, invocation.definition)
+            known = self._methods.get(key)
             if known is None:
                 return Result(error=RpcError(Status.UNIMPLEMENTED, f"the service has no method {invocation.method!r}"))
             method, arguments, timeout = known, invocation.arguments, self._timeouts.get(invocation.method)
+            if media is not None:
+                try:
+                    method = self._selected(key, invocation.definition, media)
+                except (TypeError, ValueError, ExtensionError) as error:
+                    return Result(error=RpcError(Status.INVALID_ARGUMENT, str(error)))
         if self._closed:
             return Result(error=RpcError(Status.UNAVAILABLE, "the invoker is closed"))
         if TOKEN_KEY in invocation.attachments:
@@ -174,12 +204,15 @@ class TripleInvoker(PooledInvoker[TripleClient]):
         # A unary call has a timeout; a streaming one runs until its stream exits.
         if timeout is not None:
             try:
-                return await call_within(timeout, invocation.method, method.call(self._client, invocation, timeout))
+                return await call_within(
+                    timeout, invocation.method, method.call(self._select_client(), invocation, timeout)
+                )
             finally:
                 self._calls.leave()
 
         try:
-            result = await method.open(self._client, invocation, on_exit=self._calls.leave)
+            assert isinstance(method, GrpcMethod)
+            result = await method.open(self._select_client(), invocation, on_exit=self._calls.leave)
         except BaseException:
             self._calls.leave()
             raise
@@ -188,15 +221,35 @@ class TripleInvoker(PooledInvoker[TripleClient]):
             self._calls.leave()
         return result
 
-    def _grpc_method(self, method: Method, messages: GrpcMessages) -> GrpcMethod:
+    def _selected(self, key: DispatchKey, method: Method, media: str) -> GrpcMethod | HttpMethod:
+        identity = (key, media)
+        if identity in self._formats:
+            return self._formats[identity]
+        messages = messages_for(self._url, method, media, overloaded=not isinstance(key, str))
+        selected: GrpcMethod | HttpMethod
+        if is_http(media):
+            headers = tuple(
+                (k, v)
+                for k, v in self._fields
+                if k not in (HttpHeader.TE, GrpcHeader.ENCODING, GrpcHeader.ACCEPT_ENCODING)
+            )
+            selected = HttpMethod(
+                f"/{self._path}/{method.name}".encode(), self._pseudo, headers, media, messages, self._settings
+            )
+        else:
+            selected = self._grpc_method(method, messages, media)
+        self._formats[identity] = selected
+        return selected
+
+    def _grpc_method(self, method: Method, messages: GrpcMessages, media: str | None = None) -> GrpcMethod:
         """Return the call of ``method`` of the service, its values travelling as ``messages``."""
         headers = (
             *self._pseudo,
-            (HttpHeader.PATH, f"/{self._interface}/{method.name}".encode()),
-            (HttpHeader.CONTENT_TYPE, content_type(messages.content_subtype)),
+            (HttpHeader.PATH, f"/{self._path}/{method.name}".encode()),
+            (HttpHeader.CONTENT_TYPE, media_header(media) if media else content_type(messages.content_subtype)),
             *self._fields,
         )
-        return GrpcMethod(method, headers, messages, self._settings)
+        return GrpcMethod(method, headers, messages, self._settings, expected=media)
 
     def _generic_method(self) -> tuple[GrpcMethod, JavaSerialization]:
         """Return the call of ``$invoke`` and the format of Java objects of its values, made on the first generic call.
@@ -214,3 +267,22 @@ class TripleInvoker(PooledInvoker[TripleClient]):
             self._generic = self._grpc_method(GENERIC_INVOKE, grpc_messages(java, GENERIC_INVOKE)), java
 
         return self._generic
+
+
+def _checked(invocation: Invocation, media: str) -> Invocation:
+    """Reject conflicting user fields and write the selected media only once."""
+    if not invocation.attachments:
+        return invocation
+    fields = MultiDict[str | bytes]()
+    for key, value in invocation.attachments.items():
+        if key.lower() == "content-type":
+            if not isinstance(value, str) or parse_media(value) != media:
+                raise ValueError("Content-Type attachment conflicts with the selected media type")
+        elif is_http(media) and key.lower() == "accept":
+            if not isinstance(value, str) or not accepts(value, media):
+                raise ValueError("Accept excludes the selected media type")
+        elif is_http(media) and key.lower() in ("host", "content-encoding"):
+            raise ValueError(f"attachment key {key!r} is reserved")
+        else:
+            fields.add(key, value)
+    return attrs.evolve(invocation, attachments=fields)

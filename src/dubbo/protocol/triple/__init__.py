@@ -15,7 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from .base import TripleCodec
 from .exceptions import ErrorDetail, TripleError
 from .protocol import TripleProtocol
 
-__all__ = ["ErrorDetail", "TripleError", "TripleProtocol"]
+__all__ = ["ErrorDetail", "TripleCodec", "TripleError", "TripleProtocol"]

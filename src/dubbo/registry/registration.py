@@ -23,23 +23,34 @@ from collections.abc import Collection, Mapping
 from anyio import to_thread
 
 from dubbo.constants import (
+    ACCEPTS_KEY,
     APPLICATION_KEY,
+    APPLICATION_VERSION_KEY,
     ARCHITECTURE_KEY,
+    AUTH_KEY,
+    AUTHENTICATOR_KEY,
     CLUSTER_KEY,
     DEFAULT_REGISTER,
     DEPRECATED_KEY,
+    DOCUMENT_KEY,
     DUBBO_VERSION,
     DUBBO_VERSION_KEY,
+    DYNAMIC_KEY,
     ENVIRONMENT_KEY,
+    EXT_PROTOCOL_KEY,
     EXTRA_KEYS_KEY,
     GROUP_KEY,
     INTERFACE_KEY,
+    IS_EXTRA_KEY,
+    LAYER_KEY,
     LOADBALANCE_KEY,
+    LOCAL_PROTOCOL,
     METHODS_KEY,
     ORGANIZATION_KEY,
     OWNER_KEY,
     PATH_KEY,
     PREFER_SERIALIZATION_KEY,
+    PREFERRED_PROTOCOL_KEY,
     REGISTER_KEY,
     RELEASE_KEY,
     SERIALIZATION_KEY,
@@ -54,6 +65,7 @@ from dubbo.constants import (
     WEIGHT_KEY,
 )
 from dubbo.protocol.exported import ExportedService
+from dubbo.protocol.media import is_capability
 from dubbo.url import URL
 from dubbo.utils.converters import boolean, comma_separated
 from dubbo.utils.net import local_host
@@ -61,6 +73,7 @@ from dubbo.utils.release import RELEASE
 
 __all__ = [
     "RELEASE",
+    "accepts_service",
     "provider_url",
     "published_parameters",
     "registered_host",
@@ -78,6 +91,9 @@ _WILDCARD_HOSTS = frozenset({"0.0.0.0", "::"})
 # Parameters that a provider publishes and its consumers take, besides those of each method.
 _PUBLISHED_KEYS = (
     APPLICATION_KEY,
+    APPLICATION_VERSION_KEY,
+    DOCUMENT_KEY,
+    LAYER_KEY,
     OWNER_KEY,
     ORGANIZATION_KEY,
     ARCHITECTURE_KEY,
@@ -90,6 +106,7 @@ _PUBLISHED_KEYS = (
     TAG_KEY,
     TOKEN_KEY,
     DEPRECATED_KEY,
+    PREFER_SERIALIZATION_KEY,
     SERIALIZATION_KEY,
 )
 # Parameters of each method that a provider publishes and its consumers take.
@@ -124,7 +141,7 @@ def published_parameters(parameters: Mapping[str, str], methods: Collection[str]
 def registered_parameters(methods: Collection[str]) -> dict[str, str]:
     """Return the parameters every registered URL carries: ``methods`` sorted, the versions, and the registration time."""
     return {
-        METHODS_KEY: ",".join(sorted(methods)),
+        METHODS_KEY: ",".join(sorted(set(methods))),
         DUBBO_VERSION_KEY: DUBBO_VERSION,
         RELEASE_KEY: RELEASE,
         TIMESTAMP_KEY: registration_time(),
@@ -138,6 +155,21 @@ def registers(registry: URL) -> bool:
         ValueError: ``register`` is not a boolean.
     """
     return registry.get_parameter(REGISTER_KEY, boolean, DEFAULT_REGISTER)
+
+
+def accepts_service(registry: URL, service: URL) -> bool:
+    """Return whether both sides enable registration and the registry accepts this protocol.
+
+    Positive names form an allowlist. Only when there are none do names
+    starting with a minus sign exclude individual protocols.
+    """
+    if service.protocol == LOCAL_PROTOCOL or not registers(registry) or not registers(service):
+        return False
+    protocols = comma_separated(registry.parameters.get(ACCEPTS_KEY, ""))
+    allowed = {name for name in protocols if not name.startswith("-")}
+    if allowed:
+        return service.protocol in allowed
+    return f"-{service.protocol}" not in protocols
 
 
 def simplified(registry: URL) -> bool:
@@ -155,7 +187,7 @@ def registration_time() -> str:
 
 
 def _published(key: str, methods: Collection[str] | None) -> bool:
-    if key in _PUBLISHED_KEYS:
+    if key in _PUBLISHED_KEYS or is_capability(key):
         return True
 
     method, _, name = key.rpartition(".")
@@ -176,9 +208,12 @@ def provider_url(service: ExportedService) -> URL:
     """Return the URL that registries publish for ``service``: what its consumers take from it."""
     methods = [method.name for method in service.definition.methods]
     parameters = published_parameters(service.url.parameters, methods) | registered_parameters(methods)
+    for key in (AUTH_KEY, AUTHENTICATOR_KEY, DYNAMIC_KEY, EXT_PROTOCOL_KEY, IS_EXTRA_KEY, PREFERRED_PROTOCOL_KEY):
+        if key in service.url.parameters:
+            parameters[key] = service.url.parameters[key]
 
     return service.url.replace(
-        path=service.interface,
+        path=service.url.path or service.interface,
         parameters=parameters | {SIDE_KEY: "provider", INTERFACE_KEY: service.interface},
     )
 
@@ -191,11 +226,14 @@ def with_extra_keys(url: URL, served: URL, registry: URL) -> URL:
 
 def registered_provider_url(url: URL, registry: URL) -> URL:
     """Return ``url`` as ``registry`` takes it: whole, or simplified to what consumers need."""
+    if DYNAMIC_KEY not in url.parameters and DYNAMIC_KEY in registry.parameters:
+        url = url.update_parameters({DYNAMIC_KEY: registry.parameters[DYNAMIC_KEY]})
     if not simplified(registry):
         return url
 
     parameters = url.parameters
-    kept = _PROVIDER_KEYS | set(comma_separated(registry.parameters.get(EXTRA_KEYS_KEY, "")))
+    kept = _PROVIDER_KEYS | {DYNAMIC_KEY, EXT_PROTOCOL_KEY, IS_EXTRA_KEY, PREFERRED_PROTOCOL_KEY}
+    kept |= set(comma_separated(registry.parameters.get(EXTRA_KEYS_KEY, "")))
     # The interface is kept where the path differs, so that consumers still find the service by it.
     if url.path != parameters.get(INTERFACE_KEY, url.path):
         kept |= {INTERFACE_KEY}
@@ -203,6 +241,8 @@ def registered_provider_url(url: URL, registry: URL) -> URL:
 
     return url.replace(
         parameters={
-            key: value for key, value in parameters.items() if value and (key in kept or key.startswith(prefixes))
+            key: value
+            for key, value in parameters.items()
+            if value and (key in kept or is_capability(key) or key.startswith(prefixes))
         },
     )
