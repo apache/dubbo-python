@@ -381,6 +381,8 @@ async def test_a_path_that_stops_carrying_data_is_left_for_a_new_connection_afte
                     await stream.receive_response()
 
 
+# The refusal arrives as the operating system reports it, at its own pace.
+@pytest.mark.real_clock
 async def test_a_closed_port_fails_the_attempt_at_once(request_headers, client_url) -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserved:
         reserved.bind(("127.0.0.1", 0))

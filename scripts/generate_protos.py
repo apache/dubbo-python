@@ -17,7 +17,7 @@
 
 # /// script
 # requires-python = ">=3.11"
-# # protoc 31.1 writes modules that every protobuf from 6.31.1, the lowest the package takes, reads.
+# # protoc 31.1 writes modules that every protobuf from 6.31.1 reads, which the package takes.
 # dependencies = ["apache-dubbo", "grpcio-tools==1.74.0"]
 #
 # [tool.uv.sources]

@@ -1750,7 +1750,16 @@ async def test_consumers_follow_the_applications_mapped_to_an_interface(
     [pytest.param("zookeeper", marks=pytest.mark.zookeeper), pytest.param("nacos", marks=pytest.mark.nacos)],
 )
 async def test_one_reference_follows_a_rolling_application_through_an_empty_registry(
-    request, registry, consumer_updates, greeter_contract, greeter_impl_type, consumer, provider, zk, delete_tree
+    request,
+    registry,
+    consumer_updates,
+    greeter_contract,
+    greeter_impl_type,
+    consumer,
+    provider,
+    zk,
+    delete_tree,
+    write_nacos_config,
 ):
     server = request.getfixturevalue(registry)
     root = f"roll-{uuid.uuid4().hex}"
@@ -1814,17 +1823,15 @@ async def test_one_reference_follows_a_rolling_application_through_an_empty_regi
             async with zk(address) as client:
                 await delete_tree(client, f"/{root}")
         else:
-            from v2.nacos import ConfigParam
-
             from dubbo.transport.nacos import get_nacos_config_client
 
             async with ApplicationScope() as scope:
                 config = await get_nacos_config_client(
                     URL.parse(address).replace(attributes={APPLICATION_SCOPE: scope})
                 )
-                await config._connected().remove_config(ConfigParam(data_id="test.registry.Greeter", group="mapping"))
+                await write_nacos_config(config, "test.registry.Greeter", "mapping", None)
                 if revision is not None:
-                    await config._connected().remove_config(ConfigParam(data_id=root, group=revision))
+                    await write_nacos_config(config, root, revision, None)
 
 
 async def test_provided_by_skips_the_mapping(
