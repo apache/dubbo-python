@@ -383,21 +383,31 @@ async def test_an_ephemeral_port_taken_for_udp_is_tried_again(monkeypatch, refus
         assert (b"alt-svc", b'h3=":%d"' % server.address[1]) in response
 
 
-async def test_a_server_whose_fixed_port_is_taken_for_udp_fails_to_start_and_frees_its_tcp_port() -> None:
+async def test_a_server_whose_fixed_port_is_taken_for_udp_fails_to_start_and_frees_its_tcp_port(
+    free_tcp_port_factory,
+) -> None:
     pytest.importorskip("ngquic")
 
     async def h3_ok(stream) -> None:
         await stream.send_response(((b":status", b"200"),), end_stream=True)
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as taken:
-        taken.bind(("127.0.0.1", 0))
-        port = taken.getsockname()[1]
+        # Windows can reserve different ranges for TCP and UDP. The TCP bind must succeed before UDP fails.
+        for attempt in range(8):
+            port = free_tcp_port_factory(socket.AF_INET)
+            try:
+                taken.bind(("127.0.0.1", port))
+                break
+            except OSError as error:
+                if error.errno not in (errno.EADDRINUSE, errno.EACCES) or attempt == 7:
+                    raise
+
         with pytest.raises(OSError) as raised:  # noqa: PT011 - the system words the refusal
             async with AioHttpServer(url(port, tls=_SERVER_TLS), h2=h2_ok, h3=h3_ok):
                 raise AssertionError("the server started")
         assert raised.value.errno == errno.EADDRINUSE
-        with pytest.raises(OSError, match="All connection attempts failed"):
-            await anyio.connect_tcp("127.0.0.1", port)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", port))
 
 
 async def test_closing_an_http3_only_server_under_cancellation_stops_it_at_once() -> None:
