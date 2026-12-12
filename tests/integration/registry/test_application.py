@@ -2330,13 +2330,12 @@ async def test_a_media_restriction_tracks_provider_addition_and_withdrawal(
             with pytest.raises(RpcError, match="no compatible") as caught:
                 await greeter.greet(request)
             assert caught.value.status == Status.FAILED_PRECONDITION
-            since = len(consumer_updates.snapshots)
             async with new:
-                await consumer_updates.wait_for(lambda urls: len(urls) == 2, since=since)
+                await consumer_updates.wait_for_providers(old, new)
                 for _ in range(4):
                     assert (await greeter.greet(request)).value == "new: hello x"
-                since = len(consumer_updates.snapshots)
-            await consumer_updates.wait_for(lambda urls: len(urls) == 1, since=since)
-            with pytest.raises(RpcError, match="no compatible"):
+            await consumer_updates.wait_for_providers(old)
+            with pytest.raises(RpcError, match="no compatible") as caught:
                 await greeter.greet(request)
+            assert caught.value.status == Status.FAILED_PRECONDITION
         assert (await greeter.greet(request)).value == "old: hello x"

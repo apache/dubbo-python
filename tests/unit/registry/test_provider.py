@@ -24,7 +24,7 @@ import anyio
 import pytest
 from anyio.lowlevel import checkpoint
 
-from dubbo.config import ApplicationConfig, DubboConfig, ShutdownConfig
+from dubbo.config import ApplicationConfig, DubboConfig, ProtocolConfig, ShutdownConfig
 from dubbo.extension import ApplicationScope, extensions
 from dubbo.protocol.exported import ExportedService
 from dubbo.registry import InterfaceRegistry, provider
@@ -480,7 +480,11 @@ async def test_registering_and_reregistering_on_a_rule_change_leaves_nothing_reg
     memory_zookeeper, config_store, cancel_at_every_step, mode
 ) -> None:
     ensemble = memory_zookeeper
-    config = DubboConfig(application=ApplicationConfig(name="demo"), shutdown=ShutdownConfig(unregister_wait=0))
+    config = DubboConfig(
+        application=ApplicationConfig(name="demo"),
+        protocols={"tri": ProtocolConfig(host="127.0.0.1", port=0)},
+        shutdown=ShutdownConfig(unregister_wait=0),
+    )
     definition = Service(interface="greeter", methods=[Method(name="Greet", request=(), response=None)])
     rules = _RULES.format
 

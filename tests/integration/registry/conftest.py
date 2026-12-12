@@ -143,12 +143,21 @@ async def real_registry_address(zookeeper, delete_tree, zk):
 class _ConsumerUpdates:
     def __init__(self):
         self.snapshots = []
+        self.latest = {}
         self.changed = anyio.Event()
 
-    def publish(self, urls):
+    def publish(self, router, urls):
+        self.latest[router] = urls
         self.snapshots.append(urls)
         self.changed.set()
         self.changed = anyio.Event()
+
+    async def wait_for_providers(self, *providers: Dubbo):
+        """Wait until every directory sees exactly these providers, including both directories in mode all."""
+        ports = sorted(app.exported_urls[0].port for app in providers)
+        with anyio.fail_after(5):
+            while not self.latest or any(sorted(url.port for url in urls) != ports for urls in self.latest.values()):
+                await self.changed.wait()
 
     async def wait_for(self, predicate, *, since=0):
         with anyio.fail_after(5):
@@ -170,13 +179,14 @@ def consumer_updates(isolated_extensions) -> _ConsumerUpdates:
             pass
 
         async def __aenter__(self) -> Self:
+            updates.latest[self] = []
             return self
 
         async def aclose(self) -> None:
-            pass
+            updates.latest.pop(self, None)
 
         def notify(self, invokers: Sequence[Invoker]) -> None:
-            updates.publish([invoker.url for invoker in invokers])
+            updates.publish(self, [invoker.url for invoker in invokers])
 
         def route(self, invokers: Sequence[Invoker], invocation: Invocation) -> Sequence[Invoker]:
             return invokers

@@ -255,7 +255,8 @@ async def test_override_rules_in_nacos_that_change_in_quick_succession_leave_one
 
 async def test_nacos_instance_metadata_preserves_http1_capabilities(nacos):
     group = f"test-{uuid.uuid4().hex}"
-    registry = RegistryConfig(address=f"nacos://{nacos}", group=group, mode=RegistryMode.INSTANCE)
+    # The service-to-application mapping is shared across naming groups within a namespace.
+    registry = RegistryConfig(address=f"nacos://{nacos}", group=group, namespace=group, mode=RegistryMode.INSTANCE)
     app = Dubbo(
         application=ApplicationConfig(name=f"greeter-{group}"),
         registries={"nacos": registry},
