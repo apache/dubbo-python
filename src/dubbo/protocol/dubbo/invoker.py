@@ -27,6 +27,8 @@ from dubbo.constants import (
     GROUP_KEY,
     INTERFACE_KEY,
     PATH_KEY,
+    RETURN_KEY,
+    SENT_KEY,
     TIMEOUT_KEY,
     TOKEN_KEY,
     VERSION_KEY,
@@ -35,11 +37,11 @@ from dubbo.exceptions import RpcError, Status
 from dubbo.protocol.generic import GENERIC_INVOKE, invoke_arguments
 from dubbo.protocol.java import caller_error
 from dubbo.protocol.served import ClientPool, PooledInvoker, call_within
-from dubbo.rpc.definition import RpcType, Service
+from dubbo.rpc.definition import DispatchKey, RpcType, Service, method_key
 from dubbo.rpc.invocation import Invocation, Result, method_timeout
 from dubbo.serialization import JavaSerialization
 from dubbo.url import URL
-from dubbo.utils.converters import to_milliseconds
+from dubbo.utils.converters import boolean, to_milliseconds
 
 from .body import DubboMessages, ResponseCodec, ResponseStatus, status_error, to_attachments
 from .client import DubboClient
@@ -58,7 +60,7 @@ class DubboServiceMessages:
     """
 
     responses: ResponseCodec
-    methods: Mapping[str, DubboMessages]
+    methods: Mapping[DispatchKey, DubboMessages]
     generic: DubboMessages
 
     @classmethod
@@ -70,10 +72,15 @@ class DubboServiceMessages:
         """
         responses = ResponseCodec(serialization)
         methods = {}
+        signatures = set()
         for method in definition.methods:
             if method.rpc_type is not RpcType.UNARY:
                 raise TypeError(f"Dubbo carries unary calls, but {method.name} is {method.rpc_type.value}")
-            methods[method.name] = DubboMessages(responses, definition.interface, version, method)
+            codec = DubboMessages(responses, definition.interface, version, method)
+            if (method.name, codec.descriptor) in signatures:
+                raise TypeError(f"duplicate Java signature {method.name}({codec.descriptor})")
+            signatures.add((method.name, codec.descriptor))
+            methods[method_key(definition, method.name, method)] = codec
         generic = DubboMessages(responses, definition.interface, version, GENERIC_INVOKE)
         return cls(responses=responses, methods=methods, generic=generic)
 
@@ -97,14 +104,19 @@ class DubboInvoker(PooledInvoker[DubboClient]):
         self,
         url: URL,
         definition: Service,
-        client: DubboClient,
+        connections: tuple[DubboClient, ...],
         codecs: DubboServiceMessages,
         clients: ClientPool[DubboClient],
     ) -> None:
         """``codecs`` are those of ``definition`` at the version of ``url``."""
         self._url = url
+        self._returns = url.get_parameter(RETURN_KEY, boolean, True)
+        self._method_returns = url.get_method_parameters(RETURN_KEY, boolean)
+        self._sent = url.get_parameter(SENT_KEY, boolean, False)
+        self._method_sent = url.get_method_parameters(SENT_KEY, boolean)
         self._responses = codecs.responses
-        self._methods = methods = codecs.methods
+        self._definition = definition
+        self._methods = codecs.methods
         self._generic = codecs.generic
 
         # The request names the interface; a provider finds the exported service by this path, which a context path
@@ -114,16 +126,12 @@ class DubboInvoker(PooledInvoker[DubboClient]):
             if url.parameters.get(key):
                 attachments[key] = url.parameters[key]
         self._attachments = attachments
-        self._timeouts = {name: method_timeout(url, name) for name in methods}
-        super().__init__(url, client, clients)
+        self._timeouts = {method.name: method_timeout(url, method.name) for method in definition.methods}
+        super().__init__(url, connections, clients)
 
     @property
     def url(self) -> URL:
         return self._url
-
-    @property
-    def available(self) -> bool:
-        return not self._closed and self._client.available
 
     async def invoke(self, invocation: Invocation) -> Result:
         if invocation.generic is not None:
@@ -131,7 +139,7 @@ class DubboInvoker(PooledInvoker[DubboClient]):
             arguments = invoke_arguments(self._responses.serialization, invocation.definition, invocation.arguments)
             timeout = method_timeout(self._url, invocation.method)
         else:
-            known = self._methods.get(invocation.method)
+            known = self._methods.get(method_key(self._definition, invocation.method, invocation.definition))
             if known is None:
                 return Result(error=RpcError(Status.UNIMPLEMENTED, f"the service has no method {invocation.method!r}"))
             method, arguments, timeout = known, invocation.arguments, self._timeouts[invocation.method]
@@ -159,13 +167,23 @@ class DubboInvoker(PooledInvoker[DubboClient]):
 
         self._calls.enter()
         try:
+            if not self._method_returns.get(invocation.method, self._returns):
+                sent = self._method_sent.get(invocation.method, self._sent)
+                return await call_within(timeout, invocation.method, self._send(body, sent))
             return await call_within(timeout, invocation.method, self._call(method, body))
         finally:
             self._calls.leave()
 
+    async def _send(self, body: bytes, sent: bool) -> Result:
+        try:
+            await self._select_client().send(body, sent=sent)
+        except RpcError as error:
+            return Result(error=error)
+        return Result()
+
     async def _call(self, method: DubboMessages, body: bytes) -> Result:
         try:
-            status, data = await self._client.call(body)
+            status, data = await self._select_client().call(body)
         except RpcError as error:
             return Result(error=error)
 

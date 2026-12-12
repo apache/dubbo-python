@@ -30,12 +30,12 @@ import attrs
 
 from dubbo.constants import DEFAULT_GENERIC, GENERIC_KEY
 from dubbo.exceptions import RpcError, Status
-from dubbo.rpc.definition import Method, Parameter, RpcType, Service
+from dubbo.rpc.definition import DispatchKey, Method, Parameter, RpcType, Service, method_key
 from dubbo.rpc.invocation import Invocation, Invoke, Result
-from dubbo.serialization import JavaSerialization
+from dubbo.serialization import Codec, JavaSerialization
 from dubbo.utils.annotations import TYPE_ALIASES, UNIONS
 
-from .java import java_type_name
+from .java import java_type_name, select_overload
 
 __all__ = ["GENERIC_INVOKE", "GenericInvoker", "builtin_methods", "invoke_arguments"]
 
@@ -102,30 +102,52 @@ class GenericInvoker:
     def __init__(self, invoke: Invoke, service: Service, serialization: JavaSerialization) -> None:
         self._invoke = invoke
         self._interface = service.interface
-        self._methods = {method.name: method for method in service.methods if method.rpc_type is RpcType.UNARY}
+        self._service = service
+        self._methods: dict[str, Method] = {}
+        self._overloads: dict[str, dict[tuple[str, ...], Method]] = {}
         self._serialization = serialization
         self._any = serialization.codec((Any,))
         # The arguments of each method, decoded as its parameters type them, which fills a class from a map.
-        self._arguments = {
-            method.name: serialization.codec((types.GenericAlias(tuple, tuple(p.type for p in method.request)),))
-            for method in self._methods.values()
-        }
-        # The Java types of the parameters of each method, which a call naming them must name; None where one has none.
-        self._signatures = {method.name: _signature(serialization, method) for method in self._methods.values()}
+        self._arguments: dict[DispatchKey, Codec[tuple[Any, ...]]] = {}
+        self._signatures: dict[str, tuple[str, ...] | None] = {}
+        for method in service.methods:
+            if method.rpc_type is not RpcType.UNARY:
+                continue
+
+            key = method_key(service, method.name, method)
+            signature = _signature(serialization, method)
+            if isinstance(key, str):
+                self._methods[key] = method
+                self._signatures[key] = signature
+            else:
+                candidates = self._overloads.setdefault(method.name, {})
+                if signature is None:
+                    raise TypeError(f"{method.name} overloads require Java parameter types")
+                if signature in candidates:
+                    raise TypeError(f"duplicate Java signature {method.name}({', '.join(signature)})")
+                candidates[signature] = method
+
+            parameters = types.GenericAlias(tuple, tuple(p.type for p in method.request))
+            self._arguments[key] = serialization.codec((parameters,))
 
     async def invoke(self, invocation: Invocation) -> Result:
         name, parameter_types, arguments = invocation.arguments
         mode = invocation.attachments.get(GENERIC_KEY) or DEFAULT_GENERIC
         if mode != DEFAULT_GENERIC:
             return Result(error=RpcError(Status.UNIMPLEMENTED, f"generic calls of the mode {mode!r} are not served"))
-        method = self._methods.get(name)
-        if method is None:
-            return Result(error=RpcError(Status.UNIMPLEMENTED, f"{self._interface} has no unary method {name!r}"))
-        # A call that names the parameter types calls the method of that signature alone.
-        signature = self._signatures[name]
-        if parameter_types is not None and signature is not None and tuple(parameter_types) != signature:
-            message = f"{self._interface} has no method {name}({', '.join(map(str, parameter_types))})"
-            return Result(error=RpcError(Status.UNIMPLEMENTED, message))
+        if name in self._overloads:
+            try:
+                method = select_overload(name, self._overloads[name], parameter_types, len(arguments or ()))
+            except RpcError as error:
+                return Result(error=error)
+        else:
+            method = self._methods.get(name)
+            if method is None:
+                return Result(error=RpcError(Status.UNIMPLEMENTED, f"{self._interface} has no unary method {name!r}"))
+            signature = self._signatures[name]
+            if parameter_types is not None and signature is not None and tuple(parameter_types) != signature:
+                message = f"{self._interface} has no method {name}({', '.join(map(str, parameter_types))})"
+                return Result(error=RpcError(Status.UNIMPLEMENTED, message))
 
         try:
             # No arguments at all stand for null in each parameter.
@@ -155,7 +177,8 @@ class GenericInvoker:
         named = tuple(
             _restore(argument, parameter.type) for argument, parameter in zip(arguments, method.request, strict=True)
         )
-        return self._arguments[method.name].decode(self._any.encode((named,)))[0]
+        key = method_key(self._service, method.name, method)
+        return self._arguments[key].decode(self._any.encode((named,)))[0]
 
 
 def _signature(serialization: JavaSerialization, method: Method) -> tuple[str, ...] | None:

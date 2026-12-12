@@ -31,12 +31,21 @@ _UNCOMPRESSED = 0
 _COMPRESSED = 1
 
 
-def frame(message: bytes, compressor: Compressor | None = None) -> bytes:
-    """Prefix a message with its flag and length, compressing it first with ``compressor`` when there is one."""
+def frame(message: bytes, compressor: Compressor | None = None, *, max_size: int | None = None) -> bytes:
+    """Prefix the message with its flag and length, optionally compressing it.
+
+    Raises:
+        RpcError: The message exceeds the limit before or after compression.
+    """
+    if max_size is not None and len(message) > max_size:
+        raise RpcError(Status.RESOURCE_EXHAUSTED, f"message of {len(message)} bytes is larger than {max_size}")
     if compressor is None:
         return _PREFIX.pack(_UNCOMPRESSED, len(message)) + message
-
     message = compressor.compress(message)
+    if max_size is not None and len(message) > max_size:
+        raise RpcError(
+            Status.RESOURCE_EXHAUSTED, f"compressed message of {len(message)} bytes is larger than {max_size}"
+        )
     return _PREFIX.pack(_COMPRESSED, len(message)) + message
 
 

@@ -32,8 +32,10 @@ from dubbo.config import (
     ConfigCenterConfig,
     MetadataType,
     ProtocolConfig,
+    ReferenceConfig,
     RegistryConfig,
     RegistryMode,
+    ServiceConfig,
     ShutdownConfig,
 )
 from dubbo.extension import ApplicationScope
@@ -249,3 +251,24 @@ async def test_override_rules_in_nacos_that_change_in_quick_succession_leave_one
             await anyio.sleep(1)
             async with watch(mode) as settled:
                 assert await anext(settled) == "30"
+
+
+async def test_nacos_instance_metadata_preserves_http1_capabilities(nacos):
+    group = f"test-{uuid.uuid4().hex}"
+    registry = RegistryConfig(address=f"nacos://{nacos}", group=group, mode=RegistryMode.INSTANCE)
+    app = Dubbo(
+        application=ApplicationConfig(name=f"greeter-{group}"),
+        registries={"nacos": registry},
+        protocols={"tri": ProtocolConfig(host="127.0.0.1", port=0)},
+        shutdown=ShutdownConfig(unregister_wait=0),
+        env_prefix=None,
+    )
+    app.export(GreeterImpl(), config=ServiceConfig(content_types=("application/proto",)))
+    caller = Dubbo(
+        application=ApplicationConfig(name=f"caller-{group}"), registries={"nacos": registry}, env_prefix=None
+    )
+    greeter = caller.refer(Greeter, config=ReferenceConfig(http_version="1.1", content_type="application/proto"))
+    async with app, caller:
+        assert await greeter.greet(StringValue(value="nacos")) == StringValue(value="hello nacos")
+        with dubbo.outgoing(content_type="application/json"), pytest.raises(dubbo.RpcError, match="no compatible"):
+            await greeter.greet(StringValue(value="nacos"))

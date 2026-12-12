@@ -23,19 +23,87 @@ types it declares, and from the rules here for the others.
 
 import collections.abc
 import typing
-from typing import Annotated, Any
+from collections.abc import Mapping, Sequence
+from typing import Annotated, Any, TypeVar
 
+from dubbo.constants import DEFAULT_SERIALIZATION, PREFER_SERIALIZATION_KEY, SERIALIZATION_IDS, SERIALIZATION_KEY
 from dubbo.exceptions import RemoteError, RpcError, Status
-from dubbo.rpc.definition import JavaType, Method
-from dubbo.serialization import JavaSerialization
+from dubbo.extension import extensions
+from dubbo.rpc.definition import JavaType, Method, Service
+from dubbo.serialization import JavaSerialization, Serialization
+from dubbo.url import URL
 from dubbo.utils.annotations import TYPE_ALIASES, UNIONS
+from dubbo.utils.converters import comma_separated
 
 __all__ = [
     "caller_error",
     "java_exception",
     "java_type_name",
     "method_descriptor",
+    "select_overload",
+    "select_serialization",
 ]
+
+_T = TypeVar("_T")
+
+
+def select_serialization(url: URL, definition: Service, *, server: bool) -> URL:
+    """Select a common Java object format before opening a connection.
+
+    Java also publishes object preferences on IDL services. Protobuf
+    contracts keep their own encoding. A Python endpoint serves a single
+    object codec per route and advertises only that codec.
+
+    Raises:
+        ValueError: None of the advertised object formats is installed.
+    """
+    preferences = url.parameters.get(PREFER_SERIALIZATION_KEY)
+    if not preferences:
+        return url
+    if (
+        url.protocol == "tri"
+        and definition.methods
+        and all(
+            hasattr(method.response, "DESCRIPTOR") and all(hasattr(p.type, "DESCRIPTOR") for p in method.request)
+            for method in definition.methods
+        )
+    ):
+        parameters = dict(url.parameters)
+        parameters.pop(PREFER_SERIALIZATION_KEY)
+        parameters[SERIALIZATION_KEY] = DEFAULT_SERIALIZATION
+        return url.replace(parameters=parameters)
+
+    candidates = comma_separated(preferences)
+    fallback = url.parameters.get(SERIALIZATION_KEY)
+    if fallback:
+        candidates = (*candidates, fallback)
+    installed = set(extensions.names(Serialization))
+    for name in candidates:
+        if name in SERIALIZATION_IDS and name in installed:
+            chosen = {SERIALIZATION_KEY: name}
+            if server:
+                chosen[PREFER_SERIALIZATION_KEY] = name
+            return url.update_parameters(chosen)
+    raise ValueError(f"{definition.interface} has no common Java serialization among {', '.join(candidates)}")
+
+
+def select_overload(name: str, candidates: Mapping[tuple[str, ...], _T], types: Sequence[str] | None, count: int) -> _T:
+    """Select a declared Java signature, or the only one of this arity when the caller omits types."""
+    if types is not None:
+        signature = tuple(types)
+        if signature in candidates:
+            return candidates[signature]
+        description = f"{name}({', '.join(map(str, types))})"
+    else:
+        matches = [method for signature, method in candidates.items() if len(signature) == count]
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            raise RpcError(Status.INVALID_ARGUMENT, f"ambiguous method {name}, specify Java parameter types")
+        description = f"{name} with {count} arguments"
+
+    raise RpcError(Status.UNIMPLEMENTED, f"no such method {description}")
+
 
 # The Java type each Python type stands for when the serialization names none.
 _TYPES: dict[Any, str] = {

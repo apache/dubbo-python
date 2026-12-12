@@ -16,6 +16,7 @@
 # under the License.
 
 import uuid
+from contextlib import AsyncExitStack
 
 import anyio
 import pytest
@@ -44,3 +45,24 @@ async def test_mapping_updates_leave_out_names_that_are_not_utf8(zookeeper, root
             with anyio.fail_after(5):
                 async with report.subscribe_service_app_mapping("test.Greeter") as mappings:
                     assert await anext(mappings) == {"good-app"}
+
+
+async def test_new_mapping_keeps_all_applications_registering_concurrently(zookeeper, root, zk):
+    apps = [f"app-{number}" for number in range(8)]
+    url = URL.parse(f"zookeeper://{zookeeper}?group={root}")
+
+    async with AsyncExitStack() as stack:
+        reports = []
+        for _ in apps:
+            scope = await stack.enter_async_context(ApplicationScope())
+            report = ZookeeperMetadataReport(url.replace(attributes={APPLICATION_SCOPE: scope}))
+            reports.append(await stack.enter_async_context(report))
+
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as tasks:
+                for report, app in zip(reports, apps, strict=True):
+                    tasks.start_soon(report.register_service_app_mapping, "test.Greeter", app)
+
+    async with zk(f"zookeeper://{zookeeper}") as client:
+        data = await client.get(f"{root}/mapping/test.Greeter")
+        assert sorted(data.decode().split(",")) == apps

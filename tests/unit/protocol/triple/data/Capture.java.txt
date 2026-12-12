@@ -1,0 +1,71 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements. See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership. The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License. You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.util.HexFormat;
+import java.util.List;
+
+import org.apache.dubbo.common.URL;
+import org.apache.dubbo.common.utils.SerializeSecurityManager;
+import org.apache.dubbo.rpc.model.FrameworkModel;
+import org.apache.dubbo.rpc.model.Pack;
+import org.apache.dubbo.rpc.model.ReflectionMethodDescriptor;
+import org.apache.dubbo.rpc.protocol.tri.ReflectionPackableMethod;
+import org.apache.dubbo.samples.User;
+import org.apache.dubbo.samples.UserService;
+
+class Capture {
+    private static ReflectionPackableMethod method(String name, Class<?> type) throws Exception {
+        return new ReflectionPackableMethod(
+                new ReflectionMethodDescriptor(UserService.class.getMethod(name, type)),
+                URL.valueOf("tri://127.0.0.1:50052/" + UserService.class.getName()),
+                "hessian2", List.of("hessian2"));
+    }
+
+    private static void capture(String key, Pack pack, Object value) throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        pack.pack(value, bytes);
+        System.out.println(key + " " + HexFormat.of().formatHex(bytes.toByteArray()));
+    }
+
+    public static void main(String[] args) throws Exception {
+        // This standalone codec has no service export to register its DTO.
+        FrameworkModel.defaultModel().getBeanFactory().getBean(SerializeSecurityManager.class)
+                .addToAllowed(User.class.getName());
+        User user = new User(1L, "Alice", "alice@example.com");
+        ReflectionPackableMethod find = method("getUser", long.class);
+        ReflectionPackableMethod pick = method("pick", User.class);
+        capture("long", find.getRequestPack(), new Object[] {1L});
+        capture("user", pick.getRequestPack(), new Object[] {user});
+        capture("response", find.getResponsePack(), user);
+        IllegalArgumentException error = new IllegalArgumentException("no user has ID 42");
+        error.setStackTrace(new StackTraceElement[0]);
+        capture("exception", find.getResponsePack(), error);
+
+        if (args.length > 0) {
+            HexFormat hex = HexFormat.of();
+            Object[] request = (Object[]) pick.getRequestUnpack().unpack(new ByteArrayInputStream(hex.parseHex(args[0])));
+            User response = (User) find.getResponseUnpack().unpack(new ByteArrayInputStream(hex.parseHex(args[1])));
+            if (!user.toString().equals(request[0].toString()) || !user.toString().equals(response.toString())) {
+                throw new AssertionError("unexpected Python request or response");
+            }
+        }
+    }
+}

@@ -67,12 +67,13 @@ class LocalMetadata:
     ``urls`` holds the URL a service of the framework is served with on each
     protocol of the application, by name, and ``stack`` closes the export.
     Over tri, MetadataServiceV2 is served, and also
-    the MetadataService 1.0.0 in it, for consumers that know only that one;
+    the MetadataService 1.0.0 in it unless ``only_v2`` is set;
     without tri, the MetadataService 1.0.0 is served over dubbo.
     """
 
-    def __init__(self, urls: Mapping[str, URL], stack: AsyncExitStack) -> None:
+    def __init__(self, urls: Mapping[str, URL], stack: AsyncExitStack, *, only_v2: bool = False) -> None:
         self._urls = urls
+        self._only_v2 = only_v2
         self._stack = stack
         self._metadata = MetadataStore()
         self._served: tuple[URL, ...] = ()
@@ -123,6 +124,9 @@ class LocalMetadata:
                 MetadataServiceV2Server(self._metadata),
                 app,
             )
+            if self._only_v2:
+                return (v2,)
+
             from .v1 import MetadataServiceV1Server
 
             v1 = await self._export_one(

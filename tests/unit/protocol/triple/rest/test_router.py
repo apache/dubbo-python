@@ -156,3 +156,24 @@ def test_endpoints_that_conflict_keep_the_first_when_not_unique() -> None:
     router = RestRouter([first, second], unique=False)
 
     assert _find(router, "/users/1")[0] == "/users/{id}"
+
+
+def test_case_folding_matches_literals_only_and_detects_collisions():
+    router = RestRouter([_endpoint("/Files/{ID}/Data")], case_sensitive=False)
+    assert _find(router, "/FILES/aBc/DATA") == ("/Files/{ID}/Data", {"ID": "aBc"})
+    with pytest.raises(ValueError, match="routed twice"):
+        RestRouter([_endpoint("/Files/{id}"), _endpoint("/files/{name}")], case_sensitive=False)
+
+
+def test_json_suffix_is_a_fallback_and_strict_slashes_keep_the_root():
+    router = RestRouter(
+        [_endpoint("/"), _endpoint("/doc"), _endpoint("/doc.json"), _endpoint("/image"), _endpoint("/users/{id}")],
+        trailing_slash=False,
+        suffix=True,
+    )
+    assert _find(router, "/")[0] == "/"
+    assert _find(router, "/doc.json")[0] == "/doc.json"
+    assert _find(router, "/image.json")[0] == "/image"
+    assert _find(router, "/users/Zoë.json")[1] == {"id": "Zoë.json"}
+    assert router.find_alone("GET", ["doc", ""]) is None
+    assert router.find("GET", ["image.xml"], None, None) is None

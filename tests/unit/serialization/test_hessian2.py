@@ -72,6 +72,13 @@ def test_hessian2_is_named_hessian2_and_carries_java_objects() -> None:
     assert isinstance(get_java_serialization(URL(protocol="dubbo")), Hessian2Serialization)
 
 
+def test_hessian2_preserves_python_integers_beyond_java_primitive_ranges() -> None:
+    codec = _serialization().codec((int, int | None, int, int))
+    values = (2**31, -(2**31) - 1, 2**63, -(2**63) - 1)
+
+    assert codec.decode(codec.encode(values)) == values
+
+
 def test_a_codec_decodes_the_classes_its_types_name() -> None:
     codec = _serialization().codec((str, User, dict[str, Any]))
     values = ("find", _user(), {"path": "com.example.UserService"})

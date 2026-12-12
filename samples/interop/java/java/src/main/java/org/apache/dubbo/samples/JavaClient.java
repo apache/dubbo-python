@@ -18,16 +18,17 @@
  */
 package org.apache.dubbo.samples;
 
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import org.apache.dubbo.common.stream.StreamObserver;
-import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.config.ReferenceConfig;
-import org.apache.dubbo.config.RegistryConfig;
-import org.apache.dubbo.config.bootstrap.DubboBootstrap;
 import org.apache.dubbo.rpc.RpcContext;
+import org.apache.dubbo.rpc.service.GenericService;
 
-/** The Java consumer: it finds the Python services in Nacos and calls them. */
+/** The Java consumer finds the Python services in the registry and calls them. */
 public class JavaClient {
 
     public static void main(String[] args) throws Exception {
@@ -35,12 +36,24 @@ public class JavaClient {
         greeterReference.setInterface(Greeter.class);
         ReferenceConfig<UserService> usersReference = new ReferenceConfig<>();
         usersReference.setInterface(UserService.class);
+        ReferenceConfig<GenericService> genericReference = new ReferenceConfig<>();
+        genericReference.setInterface(UserService.class.getName());
+        genericReference.setGeneric("true");
+        if (args.length > 0) {
+            for (ReferenceConfig<?> reference : List.of(greeterReference, usersReference, genericReference)) {
+                reference.setProtocol("tri");
+                reference.setGroup("greetings");
+                reference.setVersion("1.0.0");
+                if (args[0].equals("direct")) {
+                    reference.setUrl("tri://127.0.0.1:50051");
+                }
+            }
+        }
 
-        DubboBootstrap.getInstance()
-                .application(new ApplicationConfig("java-client"))
-                .registry(new RegistryConfig("nacos://127.0.0.1:8848"))
+        JavaServer.bootstrap("java-client", args)
                 .reference(greeterReference)
                 .reference(usersReference)
+                .reference(genericReference)
                 .start();
         Greeter greeter = greeterReference.get();
         UserService users = usersReference.get();
@@ -48,33 +61,67 @@ public class JavaClient {
         // An attachment set here goes with the next call only.
         RpcContext.getClientAttachment().setAttachment("trace-id", "java-7f3a");
         System.out.println(greeter.sayHello(HelloRequest.newBuilder().setName("Alice").build()).getMessage());
-        CompletableFuture<Void> done = new CompletableFuture<>();
-        greeter.sayHelloStream(HelloRequest.newBuilder().setName("Bob").build(), new StreamObserver<>() {
-            @Override
-            public void onNext(HelloReply reply) {
-                System.out.println(reply.getMessage());
-            }
-
-            @Override
-            public void onError(Throwable error) {
-                done.completeExceptionally(error);
-            }
-
-            @Override
-            public void onCompleted() {
-                done.complete(null);
-            }
-        });
-        done.get();
+        Replies stream = new Replies();
+        greeter.sayHelloStream(HelloRequest.newBuilder().setName("Bob").build(), stream);
+        stream.await();
+        Replies all = new Replies();
+        sendNames(greeter.greetAll(all));
+        all.await();
+        Replies chat = new Replies();
+        sendNames(greeter.chat(chat));
+        chat.await();
 
         RpcContext.getClientAttachment().setAttachment("trace-id", "java-7f3a");
-        System.out.println(users.getUser(1));
+        User alice = users.getUser(1);
+        System.out.println(alice);
         try {
             users.getUser(42);
         } catch (IllegalArgumentException error) {
             System.out.println(error);
         }
+        System.out.println(users.pick(7));
+        System.out.println(users.pick(7L));
+        System.out.println(users.pick((Integer) null));
+        System.out.println(users.pick("go", 2));
+        System.out.println(users.pick(alice));
+        System.out.println(users.pick(Map.of("name", "Alice")));
+        System.out.println(users.pick(List.of("Alice", "Bob")));
+        System.out.println(users.pick(new String[] {"Alice", "Bob"}));
+        System.out.println(users.pick(UserService.Role.READER));
+        GenericService generic = genericReference.get();
+        System.out.println(generic.$invoke("pick", new String[] {"long"}, new Object[] {8L}));
+        System.out.println(generic.$invoke("pick", null, new Object[] {"go", 3}));
         // Exiting stops Dubbo through its shutdown hook.
         System.exit(0);
+    }
+
+    private static void sendNames(StreamObserver<HelloRequest> requests) {
+        for (String name : List.of("Alice", "Bob")) {
+            requests.onNext(HelloRequest.newBuilder().setName(name).build());
+        }
+        requests.onCompleted();
+    }
+
+    private static class Replies implements StreamObserver<HelloReply> {
+        private final CompletableFuture<Void> done = new CompletableFuture<>();
+
+        void await() throws Exception {
+            done.get(10, TimeUnit.SECONDS);
+        }
+
+        @Override
+        public void onNext(HelloReply reply) {
+            System.out.println(reply.getMessage());
+        }
+
+        @Override
+        public void onError(Throwable error) {
+            done.completeExceptionally(error);
+        }
+
+        @Override
+        public void onCompleted() {
+            done.complete(null);
+        }
     }
 }

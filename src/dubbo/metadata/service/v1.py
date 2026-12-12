@@ -130,6 +130,8 @@ async def read_metadata_info(invoke: Invoke, revision: str) -> MetadataInfo | No
         return None
     if not message.app:
         raise ValueError("the metadata names no application")
+    if message.revision and message.revision != revision:
+        raise ValueError("the metadata belongs to another revision")
 
     services = []
     for java in (message.services or {}).values():

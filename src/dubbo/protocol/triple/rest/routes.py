@@ -53,7 +53,15 @@ class ServedRoute:
 RoutedMethod = tuple[ServedMethod, tuple[ServedRoute, ...]]
 
 
-def served_routes(definition: Service, method: Method, json: JsonSerialization) -> tuple[ServedRoute, ...]:
+def served_routes(
+    definition: Service,
+    method: Method,
+    json: JsonSerialization,
+    *,
+    path: str | None = None,
+    explicit: bool = False,
+    alias: bool = False,
+) -> tuple[ServedRoute, ...]:
     """Return the routes plain HTTP reaches ``method`` on, each with how it carries the method or why it cannot.
 
     ``method`` is one of ``definition``, or one built into the protocol for
@@ -62,8 +70,8 @@ def served_routes(definition: Service, method: Method, json: JsonSerialization) 
     Raises:
         TypeError: The method declares a route that plain HTTP cannot carry it on.
     """
-    if method.http_routes:
-        routes = []
+    routes: list[ServedRoute] = []
+    if method.http_routes and not alias:
         for route in method.http_routes:
             try:
                 routes.append(ServedRoute(route=route, default=False, messages=route_messages(method, route, json)))
@@ -71,11 +79,14 @@ def served_routes(definition: Service, method: Method, json: JsonSerialization) 
                 raise TypeError(
                     f"{definition.interface}.{method.name} cannot be served on {route.path}: {error}"
                 ) from None
-        return tuple(routes)
+        if not explicit or any(r.route.path == f"/{path}/{method.name}" and "POST" in r.route.methods for r in routes):
+            return tuple(routes)
 
     # A method without a route of its own is on the default mapping, which answers 501 when it cannot carry it;
     # the method is still served over gRPC.
-    route = HttpRoute(path=f"/{definition.interface}/{method.name}", methods=("GET", "POST"))
+    route = HttpRoute(
+        path=f"/{path or definition.interface}/{method.name}", methods=("POST",) if explicit else ("GET", "POST")
+    )
     if method not in definition.methods:
         # A built-in method, such as $invoke, is not carried over plain HTTP.
         return (ServedRoute(route=route, default=True, messages=None, unbound=_BUILT_IN),)
@@ -86,6 +97,6 @@ def served_routes(definition: Service, method: Method, json: JsonSerialization) 
             ),
         )
     try:
-        return (ServedRoute(route=route, default=True, messages=route_messages(method, route, json)),)
+        return (*routes, ServedRoute(route=route, default=True, messages=route_messages(method, route, json)))
     except TypeError as error:
         return (ServedRoute(route=route, default=True, messages=None, unbound=str(error)),)

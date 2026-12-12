@@ -452,3 +452,19 @@ async def test_a_connection_stops_writing_when_the_transport_pauses_it_and_goes_
         connection.resume_writing()
         assert len(transport.writes) == written + 2
     connection.connection_lost(None)
+
+
+@pytest.mark.parametrize("server", [True, False])
+def test_header_table_and_frame_limits_reach_the_http2_settings(server, h2_url):
+    url = h2_url("host", 1, header_table_size="0", max_frame_size="65535")
+    settings = h2_settings(url, server=server).settings
+    assert settings[ngh2.Setting.HEADER_TABLE_SIZE] == 0
+    assert settings[ngh2.Setting.MAX_FRAME_SIZE] == 65535
+    with pytest.raises(ValueError, match="max-frame-size"):
+        h2_settings(h2_url("host", 1, max_frame_size="16383"), server=server)
+
+
+@pytest.mark.parametrize("value", ["0", "-0.05", "1.1", "nan"])
+def test_window_update_ratio_must_be_a_positive_fraction(value, h2_url):
+    with pytest.raises(ValueError, match="window-update-ratio"):
+        h2_settings(h2_url("127.0.0.1", 1, window_update_ratio=value), server=True)

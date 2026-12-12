@@ -23,7 +23,7 @@ from typing import Annotated, Any, TypeVar, cast
 
 from dubbo.constants import DEFAULT_GENERIC
 
-from .context import attachments_to_send, record_response
+from .context import attachments_to_send, outgoing_content_type, record_response
 from .definition import JavaType, Method, Parameter, RpcType, get_contract_methods, get_definition
 from .invocation import Invocation, Invoke, Result
 
@@ -91,7 +91,9 @@ class GenericService:
 
         ``types`` names the Java type of each parameter, as ``Class.getName``
         names it, such as ``["java.lang.String", "long"]``; a Java provider
-        needs them to tell apart the methods of one name.
+        needs them to tell apart the methods of one name. Without them a
+        Python provider calls an overload only if exactly one has the given
+        number of parameters. It never infers a type from a value.
 
         Raises:
             TypeError: ``types`` does not name one type for each argument.
@@ -118,6 +120,7 @@ class GenericService:
             definition=definition,
             arguments=arguments,
             attachments=attachments_to_send(),
+            content_type=outgoing_content_type(),
             generic=self._generic,
         )
         return _unary_value(await self._invoke(invocation))
@@ -133,28 +136,28 @@ class _Proxy:
         methods = get_contract_methods(contract)
         self._definition = get_definition(contract)
         self._invoke = invoke
-        self._signatures = {method.name: _signature(method) for method in methods.values()}
-        self._attributes = {method.name: attribute for attribute, method in methods.items()}
         # Each method is bound once, so calling it skips __getattr__.
         for attribute, method in methods.items():
-            setattr(self, attribute, self._bind(method, getattr(contract, attribute)))
+            setattr(self, attribute, self._bind(attribute, method, getattr(contract, attribute)))
 
     def __repr__(self) -> str:
         return f"<dubbo proxy {self._definition.interface}>"
 
-    def _bind(self, method: Method, declared: Callable[..., Any]) -> Callable[..., Any]:
+    def _bind(self, attribute: str, method: Method, declared: Callable[..., Any]) -> Callable[..., Any]:
         """Return the function that calls ``method``, with the name, signature, annotations and docstring ``declared`` has."""
+        parameters = _signature(method)
         if method.rpc_type is RpcType.UNARY:
 
             async def call(*args: Any, **kwargs: Any) -> Any:
-                return _unary_value(await self._invoke(self._invocation(method, self._arguments(method, args, kwargs))))
+                arguments = self._arguments(parameters, attribute, args, kwargs)
+                return _unary_value(await self._invoke(self._invocation(method, arguments)))
 
         else:
 
             def call(*args: Any, **kwargs: Any) -> Any:
                 # Arguments are checked now; the call opens, with the
                 # attachments of that moment, when the block is entered.
-                return self._open(method, self._arguments(method, args, kwargs))
+                return self._open(method, self._arguments(parameters, attribute, args, kwargs))
 
         functools.update_wrapper(call, declared)
         signature = inspect.signature(declared)
@@ -175,8 +178,9 @@ class _Proxy:
         finally:
             record_response(call.response_attachments)
 
-    def _arguments(self, method: Method, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, ...]:
-        signature = self._signatures[method.name]
+    def _arguments(
+        self, signature: inspect.Signature, attribute: str, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> tuple[Any, ...]:
         # Every parameter given by position, in parameter order.
         if not kwargs and len(args) == len(signature.parameters):
             return args
@@ -184,7 +188,7 @@ class _Proxy:
         try:
             bound = signature.bind(*args, **kwargs)
         except TypeError as error:
-            raise TypeError(f"{self._attributes[method.name]}(): {error}") from None
+            raise TypeError(f"{attribute}(): {error}") from None
 
         bound.apply_defaults()
         return tuple(bound.arguments.values())
@@ -196,6 +200,7 @@ class _Proxy:
             definition=method,
             arguments=arguments,
             attachments=attachments_to_send(),
+            content_type=outgoing_content_type(),
         )
 
 

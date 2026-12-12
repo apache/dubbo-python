@@ -20,7 +20,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Self
 
-from dubbo.constants import BACKUP_KEY, CLIENT_KEY, SESSION_KEY
+from dubbo.constants import BACKUP_KEY, CLIENT_KEY, SESSION_KEY, TIMEOUT_KEY
 from dubbo.extension import Resource, extension_point, extensions
 from dubbo.url import URL
 from dubbo.utils.net import split_address
@@ -79,6 +79,14 @@ class ZookeeperClient(Resource, typing.Protocol):
         """
         ...
 
+    def keep_persistent(self, path: str, data: bytes = b"") -> AbstractAsyncContextManager[None]:
+        """Keep a persistent node until unregistration, even across session loss.
+
+        A later keeper replaces the node's data. An earlier keeper must
+        not delete that replacement on exit.
+        """
+        ...
+
     async def update(self, path: str, change: Callable[[bytes | None], bytes]) -> None:
         """Replace the data of the persistent node at ``path`` with ``change`` of its data.
 
@@ -131,8 +139,8 @@ async def get_zookeeper_client(url: URL) -> ZookeeperClient:
     The ``client`` parameter names the implementation, ``kazoo`` if absent,
     installed with ``apache-dubbo[zookeeper]``. The application of
     ``url.scope`` connects it on first use and disconnects it when it stops.
-    URLs that differ only in ``timeout``, or in leaving out the default port
-    2181, share it, with the ``timeout`` of the first.
+    URLs that differ only in leaving out the default port 2181 or timeout
+    of 30 seconds share it. Different timeouts require separate clients.
 
     Raises:
         ValueError: The URL has no host, a backup has a port that is no
@@ -157,5 +165,6 @@ async def get_zookeeper_client(url: URL) -> ZookeeperClient:
         url.username,
         url.password,
         parameters.get(SESSION_KEY),
+        parameters.get(TIMEOUT_KEY, "30000"),
     )
     return await url.scope.share(key, lambda: implementation(url))

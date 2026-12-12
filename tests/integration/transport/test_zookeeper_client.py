@@ -79,6 +79,16 @@ async def test_a_kept_ephemeral_node_replaces_one_that_exists_and_stays_as_its_e
     assert await client.children(f"{root}/a") == ["config"]
 
 
+async def test_a_persistent_registration_leaves_its_successor_even_with_identical_data(connected):
+    client, root = connected
+    path = f"{root}/providers/persistent"
+    async with AsyncExitStack() as later:
+        async with client.keep_persistent(path, b"provider"):
+            await later.enter_async_context(client.keep_persistent(path, b"provider"))
+        assert await client.get(path) == b"provider"
+    assert await client.get(path) is None
+
+
 async def test_data_watch_yields_the_current_data_then_changes(connected):
     client, root = connected
     path = f"{root}/rules"

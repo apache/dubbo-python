@@ -23,7 +23,7 @@ from google.protobuf.message import Message
 
 from dubbo.exceptions import RpcError, Status
 
-__all__ = ["ErrorDetail", "TripleError"]
+__all__ = ["ErrorDetail", "SignatureMismatch", "TripleError"]
 
 M = TypeVar("M", bound=Message)
 
@@ -58,6 +58,10 @@ class ErrorDetail:
         if self.type_url.rpartition("/")[2] != message_type.DESCRIPTOR.full_name:
             return None
         return message_type.FromString(self.value)
+
+
+class SignatureMismatch(ValueError):
+    """The argument types in a request name a different Java overload."""
 
 
 class TripleError(RpcError):

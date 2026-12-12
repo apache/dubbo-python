@@ -175,9 +175,15 @@ async def test_a_send_blocked_when_a_complete_response_stops_the_request_raises(
                 assert await stream.receive_data_exactly(6) == b"answer"
 
 
+@pytest.mark.parametrize("ratio", [None, "0.3", "0.75", "1"])
 async def test_h2c_round_trip_applies_flow_control_when_application_consumes_data(
-    request_headers, response_headers, h2_url
+    request_headers, response_headers, h2_url, ratio
 ) -> None:
+    options = (
+        {"initial_window_size": "32768", "connection_initial_window_size": "65535", "window_update_ratio": ratio}
+        if ratio
+        else {}
+    )
     body = bytes(range(256)) * 1024
     prefix = b"\x00" + len(body).to_bytes(4, "big")
 
@@ -191,10 +197,10 @@ async def test_h2c_round_trip_applies_flow_control_when_application_consumes_dat
         await stream.send_data(request_prefix[:2])
         await stream.send_data(request_prefix[2:] + request_body, end_stream=True)
 
-    async with AioHttpServer(h2_url("127.0.0.1", 0), h2=handler) as server:
+    async with AioHttpServer(h2_url("127.0.0.1", 0, **options), h2=handler) as server:
         host, port = server.address
         async with (
-            AioH2Client(h2_url(host, port)) as client,
+            AioH2Client(h2_url(host, port, **options)) as client,
             await client.open_stream(request_headers) as stream,
         ):
             await stream.send_data(prefix[:2])

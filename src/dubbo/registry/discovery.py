@@ -20,6 +20,7 @@
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
+from functools import partial
 from typing import Self, cast
 
 import anyio
@@ -29,12 +30,15 @@ from anyio.abc import TaskGroup, TaskStatus
 from dubbo.constants import INTERFACE_KEY
 from dubbo.exceptions import DubboError
 from dubbo.extension import Resource
+from dubbo.filter.telemetry import center_failure
 from dubbo.metadata import MetadataInfo, MetadataReport, get_metadata_report
 from dubbo.metadata.instance import InstanceMetadata, read_metadata
 from dubbo.url import APPLICATION_SCOPE, METADATA_CONSUMER_URL, URL
 from dubbo.utils import Latest, SharedWatches, backoff, create_background_task_group, follow
 
 from .base import InstanceRegistry, ServiceInstance, get_instance_registry, get_interface_registry
+from .retry import check_center, report_url, retry_report
+from .snapshots import protected
 
 __all__ = ["subscribe_by_instance", "subscribe_by_interface"]
 
@@ -46,6 +50,10 @@ _Services = Mapping[str, list[URL]]
 _READ_STAGGER = 0.25
 # Seconds the services of an application wait for the metadata of a revision that does not answer.
 _READ_WAIT = 1.0
+# Maximum time an unchanged endpoint can use the previous revision while its replacement is unreadable.
+_STALE_TIMEOUT = 30.0
+# Bound a metadata read even when the report has lost its connection.
+_READ_TIMEOUT = 10.0
 
 
 @asynccontextmanager
@@ -56,9 +64,13 @@ async def subscribe_by_interface(
 
     The arguments and the iterator follow the contract of ``InterfaceRegistry.subscribe``.
     """
-    implementation = await get_interface_registry(registry)
-    async with implementation.subscribe(interface, group=group, version=version) as snapshots:
-        yield snapshots
+    with check_center(registry):
+        implementation = await get_interface_registry(registry)
+        async with (
+            implementation.subscribe(interface, group=group, version=version) as source,
+            protected(registry, source) as snapshots,
+        ):
+            yield snapshots
 
 
 @asynccontextmanager
@@ -71,16 +83,18 @@ async def subscribe_by_instance(
     ``interface``. The references of the application of ``registry`` share
     one watch of each mapping and each application.
     """
-    instances = await get_instance_registry(registry)
-    report = await get_metadata_report(registry)
+    with check_center(registry):
+        instances = await get_instance_registry(registry)
+    report = await retry_report(registry, partial(get_metadata_report, registry))
     consumer = cast(URL | None, registry.attributes.get(METADATA_CONSUMER_URL)) or URL(
         protocol="consumer", attributes={APPLICATION_SCOPE: registry.scope}
     )
     resolver = await registry.scope.share(
-        (_InstanceResolver, registry), lambda: _InstanceResolver(instances, report, consumer)
+        (_InstanceResolver, registry), lambda: _InstanceResolver(instances, report, consumer, registry)
     )
-    async with resolver.subscribe(interface, apps) as snapshots:
-        yield snapshots
+    with check_center(report_url(registry), metadata=True):
+        async with resolver.subscribe(interface, apps) as snapshots:
+            yield snapshots
 
 
 class _InstanceResolver(Resource):
@@ -96,9 +110,10 @@ class _InstanceResolver(Resource):
     however many of its services are referenced.
     """
 
-    def __init__(self, registry: InstanceRegistry, report: MetadataReport, consumer: URL) -> None:
+    def __init__(self, registry: InstanceRegistry, report: MetadataReport, consumer: URL, center: URL) -> None:
         """The MetadataService of instances is called with the parameters and the attributes of ``consumer``."""
         self._registry = registry
+        self._center = center
         self._report = report
         self._consumer = consumer
         self._stack = AsyncExitStack()
@@ -150,7 +165,11 @@ class _InstanceResolver(Resource):
                 latest.publish(apps)
 
     async def _watch_app(self, app: str, latest: Latest[_Services]) -> None:
-        async with self._registry.subscribe(app) as snapshots, anyio.create_task_group() as task_group:
+        async with (
+            self._registry.subscribe(app) as source,
+            protected(self._center, source) as snapshots,
+            anyio.create_task_group() as task_group,
+        ):
             metadata = _AppMetadata(
                 app=app, report=self._report, consumer=self._consumer, task_group=task_group, publish=latest.publish
             )
@@ -184,6 +203,7 @@ class _InterfaceWatch:
 
     async def follow_apps(self, apps: Collection[str]) -> None:
         """Follow ``apps`` from now on, returning once each new one has been watched once."""
+        _logger.debug("Applications providing %s: %s", self._interface, sorted(apps))
         for app in self._scopes.keys() - set(apps):
             self._scopes.pop(app).cancel()
             self._urls.pop(app, None)
@@ -273,6 +293,8 @@ class _AppMetadata:
     _found: dict[str, InstanceMetadata] = attrs.field(factory=dict, init=False)
     # The reading under way of each revision in use that is not read yet.
     _reading: dict[str, _Reading] = attrs.field(factory=dict, init=False)
+    # One deadline per instance, even if the registry reports several unreadable revisions in succession.
+    _expiring: dict[str, anyio.CancelScope] = attrs.field(factory=dict, init=False)
     # Whether `follow` is about to publish, so that a revision read meanwhile leaves publishing to it.
     _settling: bool = attrs.field(default=False, init=False)
 
@@ -284,10 +306,18 @@ class _AppMetadata:
             try:
                 metadata = InstanceMetadata.from_metadata(instance.host, instance.port, instance.metadata)
             except ValueError:
-                _logger.warning("Ignoring an instance of %s", self.app, exc_info=True)
+                _logger.warning("Ignoring invalid instance metadata at %s of %s", instance.id, self.app)
                 continue
             if metadata is not None:
                 found[instance.id] = metadata
+                _logger.debug(
+                    "Found %s at %s with revision %s and %s metadata via %s",
+                    self.app,
+                    instance.id,
+                    metadata.revision,
+                    metadata.storage.value,
+                    metadata.metadata_service.protocol if metadata.metadata_service else "report",
+                )
         self._found = found
 
         # 2. Forget the revisions no instance has, and read those that are new.
@@ -296,14 +326,33 @@ class _AppMetadata:
             by_revision.setdefault(metadata.revision, []).append(metadata)
         self.infos = {revision: info for revision, info in self.infos.items() if revision in by_revision}
         for revision in self._reading.keys() - by_revision.keys():
-            self._reading.pop(revision).scope.cancel()
+            removed = self._reading.pop(revision)
+            removed.instances.clear()
+            removed.scope.cancel()
         for revision, members in by_revision.items():
             reading = self._reading.get(revision)
             if reading is not None:
-                reading.instances = members
+                reading.instances[:] = members
             elif revision not in self.infos:
                 reading = self._reading[revision] = _Reading(instances=members)
                 self.task_group.start_soon(self._keep_reading, revision, reading)
+
+        # Start the grace period before waiting for a first read, even if that read never answers.
+        withdrawn = False
+        for instance_id, kept in list(self.resolved.items()):
+            current = found.get(instance_id)
+            if current is None or kept.metadata.endpoints != current.endpoints:
+                withdrawn = True
+                del self.resolved[instance_id]
+                self._cancel_expiry(instance_id)
+            elif current.revision in self.infos:
+                self._cancel_expiry(instance_id)
+            elif instance_id not in self._expiring:
+                scope = self._expiring[instance_id] = anyio.CancelScope()
+                self.task_group.start_soon(self._expire, instance_id, scope, anyio.current_time() + _STALE_TIMEOUT)
+
+        if withdrawn and self._reading:
+            self.publish(self._services())
 
         # 3. Publish once each was tried; one that does not answer is waited for no longer than the bound.
         self._settling = True
@@ -315,11 +364,23 @@ class _AppMetadata:
             self._settling = False
         self.publish(self._services())
 
+    def _cancel_expiry(self, instance_id: str) -> None:
+        scope = self._expiring.pop(instance_id, None)
+        if scope is not None:
+            scope.cancel()
+
+    async def _expire(self, instance_id: str, scope: anyio.CancelScope, deadline: float) -> None:
+        with scope:
+            await anyio.sleep_until(deadline)
+            del self._expiring[instance_id]
+            del self.resolved[instance_id]
+            _logger.warning("Expired the previous addresses of %s at %s while retrying metadata", self.app, instance_id)
+            self.publish(self._services())
+
     def _services(self) -> _Services:
         """Return the URLs of the services by interface, from the metadata read so far.
 
-        An instance whose revision is not read yet keeps the URLs it had,
-        and one whose metadata and revision do not change keeps the same URLs.
+        An unchanged endpoint awaiting a revision keeps its previous URLs until expiry.
         """
         resolved: dict[str, _Resolved] = {}
         for instance_id, metadata in self._found.items():
@@ -328,7 +389,10 @@ class _AppMetadata:
             if info is None:
                 if kept is not None:
                     resolved[instance_id] = kept
-            elif kept is not None and kept.metadata == metadata and kept.info is info:
+                continue
+
+            self._cancel_expiry(instance_id)
+            if kept is not None and kept.metadata == metadata and kept.info is info:
                 resolved[instance_id] = kept
             else:
                 resolved[instance_id] = _Resolved(metadata=metadata, info=info, urls=self._service_urls(metadata, info))
@@ -367,22 +431,29 @@ class _AppMetadata:
 
             async def read(instance: InstanceMetadata, failed: anyio.Event) -> None:
                 try:
-                    info = await read_metadata(self.app, instance, self.report, self.consumer)
-                except (DubboError, OSError, ValueError):
+                    with anyio.fail_after(_READ_TIMEOUT):
+                        info = await read_metadata(self.app, instance, self.report, self.consumer)
+                    if info is not None and info.app != self.app:
+                        raise ValueError("the metadata belongs to another application")
+                except (DubboError, OSError, ValueError) as error:
+                    center_failure(self.consumer, metadata=True)
                     _logger.warning(
-                        "Cannot read the metadata of %s:%d at revision %s; trying another instance",
+                        "Cannot read metadata of %s at %s:%d revision %s (%s), retrying",
+                        self.app,
                         instance.host,
                         instance.port,
                         revision,
-                        exc_info=True,
+                        type(error).__name__,
                     )
-                    info = None
-                if info is not None and info.services:
-                    self.infos[revision] = info
-                    task_group.cancel_scope.cancel()
+                else:
+                    if info is None or not info.services:
+                        _logger.debug("No services for %s at revision %s, retrying", self.app, revision)
+                    elif instance in instances:
+                        self.infos[revision] = info
+                        task_group.cancel_scope.cancel()
                 failed.set()
 
-            for instance in instances:
+            for instance in tuple(instances):
                 failed = anyio.Event()
                 task_group.start_soon(read, instance, failed)
                 with anyio.move_on_after(_READ_STAGGER):
@@ -390,7 +461,7 @@ class _AppMetadata:
 
     def _service_urls(self, metadata: InstanceMetadata, info: MetadataInfo) -> list[URL]:
         try:
-            return metadata.service_urls(info)
+            urls = metadata.service_urls(info)
         except ValueError:
             # Kept as no URLs, so that the other instances still have theirs and this one is logged once.
             _logger.warning(
@@ -399,6 +470,15 @@ class _AppMetadata:
                 metadata.port,
                 self.app,
                 metadata.revision,
-                exc_info=True,
             )
             return []
+        for url in urls:
+            _logger.debug(
+                "Resolved %s revision %s to %s://%s/%s",
+                self.app,
+                metadata.revision,
+                url.protocol,
+                url.address,
+                url.path,
+            )
+        return urls

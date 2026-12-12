@@ -25,7 +25,7 @@ from typing import Any, Generic, Protocol, TypeVar
 import anyio
 import attrs
 
-from dubbo.constants import DEFAULT_SHUTWAIT, SHUTWAIT_KEY
+from dubbo.constants import CONNECTIONS_KEY, DEFAULT_SHUTWAIT, SHARE_CONNECTIONS_KEY, SHUTWAIT_KEY
 from dubbo.exceptions import RpcError, Status
 from dubbo.extension import Resource
 from dubbo.rpc.invocation import Invoker, Result
@@ -276,6 +276,34 @@ class ClientPool(Resource, Generic[_C]):
             raise
         return share.client
 
+    async def connections(self, url: URL, key: Hashable, create: Callable[[], _C]) -> tuple[_C, ...]:
+        """Acquire the shared or private connections of one reference, rolling back on failure.
+
+        Raises:
+            ValueError: A connection count is invalid.
+            Exception: A connection could not be acquired.
+        """
+        private = url.get_parameter(CONNECTIONS_KEY, int, 0)
+        shared = url.get_parameter(SHARE_CONNECTIONS_KEY, int, 1)
+        if private < 0 or shared < 1:
+            raise ValueError("connections must be non-negative and shareconnections positive")
+        if private:
+            key = object()
+        group = []
+        async with AsyncExitStack() as stack:
+            for index in range(private or shared):
+                client = await self.acquire((key, index), create)
+                stack.push_async_callback(self.release, client)
+                group.append(client)
+            stack.pop_all()
+        return tuple(group)
+
+    async def release_connections(self, group: tuple[_C, ...]) -> None:
+        """Return all shares, including when closing one client raises."""
+        async with AsyncExitStack() as stack:
+            for client in group:
+                stack.push_async_callback(self.release, client)
+
     async def release(self, client: _C) -> None:
         """Give back a share in ``client``, closing it when no share is left.
 
@@ -376,20 +404,48 @@ class MessagesCache(Generic[_M]):
         return made
 
 
-class PooledInvoker(Invoker, Generic[_C]):
-    """An invoker that calls over ``client``, taken from ``clients``; closing waits for its calls, then gives it back.
+class _Connection(Resource, Protocol):
+    @property
+    def available(self) -> bool: ...
+
+
+_ConnectionT = TypeVar("_ConnectionT", bound=_Connection)
+
+
+class PooledInvoker(Invoker, Generic[_ConnectionT]):
+    """An invoker over a group of connections, held while its calls run.
 
     Closing refuses new calls, waits up to the ``shutwait`` of ``url`` for
     those under way, and returns the client to the pool, which closes it
     once no invoker holds it.
     """
 
-    def __init__(self, url: URL, client: _C, clients: "ClientPool[_C]") -> None:
+    def __init__(self, url: URL, connections: tuple[_ConnectionT, ...], clients: "ClientPool[_ConnectionT]") -> None:
         self._shutwait = url.get_parameter(SHUTWAIT_KEY, milliseconds, DEFAULT_SHUTWAIT)
-        self._client = client
+        self._connections = connections
+        self._next = 0
         self._clients = clients
         self._closed = False
         self._calls = Calls()
+
+    @property
+    def available(self) -> bool:
+        return not self._closed and any(client.available for client in self._connections)
+
+    def _select_client(self) -> _ConnectionT:
+        connections = self._connections
+        if len(connections) == 1:
+            return connections[0]
+        start = self._next
+        while True:
+            selected = connections[self._next]
+            self._next = (self._next + 1) % len(connections)
+            if selected.available:
+                return selected
+            if self._next == start:
+                # If all are disconnected a call still tries one on demand.
+                self._next = (start + 1) % len(connections)
+                return connections[start]
 
     async def aclose(self) -> None:
         if self._closed:
@@ -399,4 +455,4 @@ class PooledInvoker(Invoker, Generic[_C]):
         try:
             await self._calls.drain(self._shutwait)
         finally:
-            await self._clients.release(self._client)
+            await self._clients.release_connections(self._connections)

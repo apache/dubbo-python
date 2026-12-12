@@ -35,6 +35,8 @@ from dubbo.constants import (
     DEFAULT_MAX_HEADER_LIST_SIZE,
     DISABLE_ACTIVE_MIGRATION_KEY,
     IDLE_TIMEOUT_KEY,
+    INITIAL_MAX_STREAM_DATA_BIDI_LOCAL_KEY,
+    INITIAL_MAX_STREAM_DATA_BIDI_REMOTE_KEY,
     INITIAL_UNI_WINDOW_SIZE_KEY,
     INITIAL_WINDOW_SIZE_KEY,
     KEEP_ALIVE_INTERVAL_KEY,
@@ -46,7 +48,7 @@ from dubbo.constants import (
     TLS_CERT_FILE_KEY,
     TLS_KEY_FILE_KEY,
 )
-from dubbo.transport.tls import server_hostname, ssl_handshake_timeout
+from dubbo.transport.tls import key_password, server_hostname, ssl_handshake_timeout
 from dubbo.url import SSL_CONTEXT, URL
 from dubbo.utils.converters import boolean, milliseconds, positive_milliseconds
 
@@ -112,11 +114,15 @@ def h3_settings(url: URL, *, server: bool) -> H3ConnectionConfig:
         ca_file=parameters.get(CA_CERT_FILE_KEY),
         cert_file=parameters.get(TLS_CERT_FILE_KEY),
         key_file=parameters.get(TLS_KEY_FILE_KEY),
+        password=key_password(url),
     )
 
     # 2. Read every parameter, then check each against its range.
     fixed_stream_window = url.get_parameter(INITIAL_WINDOW_SIZE_KEY, int, None)
     stream_window = DEFAULT_INITIAL_WINDOW_SIZE if fixed_stream_window is None else fixed_stream_window
+    local = url.get_parameter(INITIAL_MAX_STREAM_DATA_BIDI_LOCAL_KEY, int, None)
+    remote = url.get_parameter(INITIAL_MAX_STREAM_DATA_BIDI_REMOTE_KEY, int, None)
+    adaptive = fixed_stream_window is None and local is None and remote is None
     connection_window = url.get_parameter(
         CONNECTION_INITIAL_WINDOW_SIZE_KEY, int, DEFAULT_CONNECTION_INITIAL_WINDOW_SIZE
     )
@@ -137,6 +143,8 @@ def h3_settings(url: URL, *, server: bool) -> H3ConnectionConfig:
     congestion_control = _congestion_control(parameters.get(CONGESTION_CONTROL_KEY))
     for key, value in (
         (INITIAL_WINDOW_SIZE_KEY, stream_window),
+        (INITIAL_MAX_STREAM_DATA_BIDI_LOCAL_KEY, local),
+        (INITIAL_MAX_STREAM_DATA_BIDI_REMOTE_KEY, remote),
         (CONNECTION_INITIAL_WINDOW_SIZE_KEY, connection_window),
         (MAX_CONCURRENT_STREAMS_KEY, max_streams),
         (MAX_HEADER_LIST_SIZE_KEY, max_header_list),
@@ -163,9 +171,9 @@ def h3_settings(url: URL, *, server: bool) -> H3ConnectionConfig:
         max_data=connection_window,
         # The connection window stays as set; each stream window grows unless it is set.
         max_window=None,
-        max_stream_data_bidi_local=stream_window,
-        max_stream_data_bidi_remote=stream_window,
-        max_stream_window=_MAX_STREAM_WINDOW if fixed_stream_window is None else None,
+        max_stream_data_bidi_local=stream_window if local is None else local,
+        max_stream_data_bidi_remote=stream_window if remote is None else remote,
+        max_stream_window=_MAX_STREAM_WINDOW if adaptive else None,
         max_streams_bidi=max_streams,
         max_stream_data_uni=uni_window,
         max_streams_uni=uni_streams,
@@ -208,7 +216,7 @@ def _congestion_control(name: str | None) -> ngquic.CongestionControl:
 
 
 def _tls_context(
-    *, server: bool, ca_file: str | None, cert_file: str | None, key_file: str | None
+    *, server: bool, ca_file: str | None, cert_file: str | None, key_file: str | None, password: str
 ) -> ngquic.TLSContext:
     if cert_file is None and (server or key_file is not None):
         raise ValueError(f"URL parameter {TLS_CERT_FILE_KEY!r} is required by a server and by {TLS_KEY_FILE_KEY!r}")
@@ -222,6 +230,6 @@ def _tls_context(
         tls.load_default_certs()
     if cert_file is not None:
         # With an empty password, an encrypted key fails at once, with no prompt on the terminal.
-        tls.load_cert_chain(cert_file, key_file, password="")
+        tls.load_cert_chain(cert_file, key_file, password=password)
     tls.set_alpn_protocols([_ALPN])
     return tls

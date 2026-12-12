@@ -17,6 +17,7 @@
 
 import json
 
+import anyio
 import pytest
 
 from dubbo.extension import ApplicationScope
@@ -57,3 +58,26 @@ async def test_instance_registration_writes_the_curator_service_instance_format(
         "serviceType": "DYNAMIC",
         "uriSpec": None,
     }
+
+
+async def test_replacing_a_revision_in_place_updates_the_existing_instance(real_registry_address, zk):
+    instance = ServiceInstance(app="demo", host="10.0.0.5", port=50051, metadata={"dubbo.metadata.revision": "r1"})
+    async with ApplicationScope() as scope:
+        url = URL.parse(real_registry_address).replace(attributes={APPLICATION_SCOPE: scope})
+        path = f"/{url.parameters['group']}/demo/{instance.id}"
+        async with (
+            ZookeeperInstanceRegistry(url) as registry,
+            zk(real_registry_address) as client,
+            registry.register(instance),
+            registry.subscribe(instance.app) as snapshots,
+        ):
+            with anyio.fail_after(5):
+                assert await anext(snapshots) == [instance]
+                node = json.loads(await client.get(path))
+                node["payload"]["metadata"]["dubbo.metadata.revision"] = "r2"
+                await client.set(path, json.dumps(node).encode())
+                updated = await anext(snapshots)
+
+    assert updated == [
+        ServiceInstance(app="demo", host="10.0.0.5", port=50051, metadata={"dubbo.metadata.revision": "r2"})
+    ]

@@ -123,6 +123,7 @@ class SdkNacosNamingClient(NacosNamingClient):
             ip=instance.host,
             port=instance.port,
             metadata=dict(instance.metadata),
+            ephemeral=instance.ephemeral,
             service_name=key[0],
             group_name=key[1],
         )
@@ -130,9 +131,11 @@ class SdkNacosNamingClient(NacosNamingClient):
 
         async with self._registering:
             before = self._registered.get(key, {})
+            if any(previous.ephemeral != instance.ephemeral for previous in before.values()):
+                raise NacosError("a Nacos service cannot mix persistent and ephemeral registrations")
             instances = {**before, (instance.host, instance.port): param}
             try:
-                if len(instances) == 1:
+                if not instance.ephemeral or len(instances) == 1:
                     registered = await call(naming.register_instance(param), action)
                 else:
                     registered = await call(naming.batch_register_instances(_batch(key, instances)), action)
@@ -178,12 +181,22 @@ class SdkNacosNamingClient(NacosNamingClient):
         action: str,
     ) -> None:
         """Make the server hold ``instances`` of the service ``key``, registered together, or none, ``instance`` deregistered."""
-        if not instances:
+        # Persistent instances are independent. The Nacos batch API accepts ephemeral instances only.
+        if not instance.ephemeral and (previous := instances.get((instance.host, instance.port))) is not None:
+            if not await call(naming.register_instance(previous), action):
+                raise NacosError(f"cannot {action}: the server refused it")
+            return
+        if not instances or not instance.ephemeral:
             param = DeregisterInstanceParam(
-                ip=instance.host, port=instance.port, service_name=key[0], group_name=key[1]
+                ip=instance.host,
+                port=instance.port,
+                service_name=key[0],
+                group_name=key[1],
+                ephemeral=instance.ephemeral,
             )
             await call(naming.deregister_instance(param), action)
-            self._registered.pop(key, None)
+            if not instances:
+                self._registered.pop(key, None)
             return
 
         if not await call(naming.batch_register_instances(_batch(key, instances)), action):
@@ -229,6 +242,7 @@ def _instances(instances: Iterable[Instance] | None) -> list[NacosInstance]:
         NacosInstance(
             host=instance.ip,
             port=instance.port,
+            ephemeral=instance.ephemeral,
             metadata={str(key): str(value) for key, value in (instance.metadata or {}).items()},
         )
         for instance in instances or ()

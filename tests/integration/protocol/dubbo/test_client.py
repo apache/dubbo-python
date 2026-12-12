@@ -684,3 +684,30 @@ async def test_an_argument_out_of_the_range_of_its_type_fails_its_call_as_invali
         await users.find("bob", 2**70)
 
     assert caught.value.status is Status.INVALID_ARGUMENT
+
+
+@pytest.mark.parametrize("sent", ["true", "false"])
+async def test_one_way_requests_leave_no_pending_reply_and_do_not_hold_later_calls(
+    protocol, export, refer, implementation_type, sent
+):
+    entered, release, left = anyio.Event(), anyio.Event(), anyio.Event()
+
+    class Held(implementation_type):
+        async def forget(self, name: str) -> None:
+            entered.set()
+            await release.wait()
+            await super().forget(name)
+            left.set()
+
+    impl = Held()
+    users = await refer(protocol, await export(protocol, impl), f"?forget.return=false&forget.sent={sent}")
+    try:
+        with anyio.fail_after(2):
+            assert await users.forget("a") is None
+            await entered.wait()
+            assert not impl.forgotten
+            assert (await users.find("b", 1)).name == "b"
+    finally:
+        release.set()
+    await left.wait()
+    assert impl.forgotten == ["a"]

@@ -36,35 +36,68 @@ from dubbo.constants import (
     CORS_KEY,
     CORS_MAX_AGE_KEY,
     DISABLE_ACTIVE_MIGRATION_KEY,
+    ENABLE_PUSH_KEY,
+    HEADER_TABLE_SIZE_KEY,
     HEALTH_ENABLED_KEY,
     HTTP3_ENABLED_KEY,
     HTTP3_KEY,
     HTTP3_NEGOTIATION_KEY,
     IDLE_TIMEOUT_KEY,
+    INITIAL_MAX_STREAM_DATA_BIDI_LOCAL_KEY,
+    INITIAL_MAX_STREAM_DATA_BIDI_REMOTE_KEY,
     INITIAL_UNI_WINDOW_SIZE_KEY,
     INITIAL_WINDOW_SIZE_KEY,
     KEEP_ALIVE_INTERVAL_KEY,
     KEEP_ALIVE_TIMEOUT_KEY,
     MAX_ACK_DELAY_KEY,
+    MAX_BODY_SIZE_KEY,
+    MAX_CHUNK_SIZE_KEY,
     MAX_CONCURRENT_STREAMS_KEY,
     MAX_CONCURRENT_UNI_STREAMS_KEY,
+    MAX_FRAME_SIZE_KEY,
     MAX_HEADER_LIST_SIZE_KEY,
+    MAX_HEADER_SIZE_KEY,
+    MAX_INITIAL_LINE_LENGTH_KEY,
     MAX_RECEIVE_MESSAGE_SIZE_KEY,
+    MAX_RESPONSE_BODY_SIZE_KEY,
+    MAX_SEND_MESSAGE_SIZE_KEY,
+    OPENAPI_CACHE_KEY,
+    OPENAPI_DEFAULT_CONSUMES_MEDIA_TYPES_KEY,
+    OPENAPI_DEFAULT_HTTP_METHODS_KEY,
+    OPENAPI_DEFAULT_HTTP_STATUS_CODES_KEY,
     OPENAPI_ENABLED_KEY,
+    OPENAPI_EXTERNAL_DOCS_DESCRIPTION_KEY,
+    OPENAPI_EXTERNAL_DOCS_URL_KEY,
+    OPENAPI_GROUPS_KEY,
+    OPENAPI_INFO_CONTACT_EMAIL_KEY,
+    OPENAPI_INFO_CONTACT_NAME_KEY,
+    OPENAPI_INFO_CONTACT_URL_KEY,
     OPENAPI_INFO_DESCRIPTION_KEY,
     OPENAPI_INFO_TITLE_KEY,
     OPENAPI_INFO_VERSION_KEY,
+    OPENAPI_INTERFACES_KEY,
     OPENAPI_KEY,
+    OPENAPI_NAME_STRATEGY_KEY,
     OPENAPI_PATH_KEY,
     OPENAPI_SECURITY_KEY,
     OPENAPI_SECURITY_SCHEMES_KEY,
     OPENAPI_SERVERS_KEY,
     OPENAPI_SETTINGS_KEY,
+    OPENAPI_VERSIONS_KEY,
+    OPENAPIS_KEY,
     REFLECTION_ENABLED_KEY,
+    REST_CASE_SENSITIVE_MATCH_KEY,
     REST_DEFAULT_MAPPING_KEY,
+    REST_DISALLOWED_CONTENT_TYPES_KEY,
     REST_ENABLED_KEY,
+    REST_FORMAT_PARAMETER_NAME_KEY,
     REST_KEY,
+    REST_SUFFIX_PATTERN_MATCH_KEY,
+    REST_TRAILING_SLASH_MATCH_KEY,
+    VERBOSE_KEY,
+    WINDOW_UPDATE_RATIO_KEY,
 )
+from dubbo.protocol.media import media_type, media_types
 from dubbo.utils.converters import to_milliseconds
 from dubbo.utils.json import dump_json
 
@@ -100,6 +133,11 @@ class Http3Config:
             before it waits for more credit.
         connection_initial_window_size: Bytes the other side may send on one
             connection before it waits for more credit.
+        initial_max_stream_data_bidi_local: Receive credit in bytes on a
+            bidirectional stream opened here, overriding initial_window_size.
+        initial_max_stream_data_bidi_remote: Receive credit in bytes on a
+            bidirectional stream opened by the peer. Setting either credit
+            fixes the stream windows for both directions.
         max_concurrent_uni_streams: Unidirectional streams the other side
             may open at once, at least 3; ``None`` means 3.
         initial_uni_window_size: Bytes the other side may send on one
@@ -129,6 +167,12 @@ class Http3Config:
     )
     connection_initial_window_size: int | None = attrs.field(
         default=None, validator=positive, metadata=url_parameter(CONNECTION_INITIAL_WINDOW_SIZE_KEY)
+    )
+    initial_max_stream_data_bidi_local: int | None = attrs.field(
+        default=None, validator=positive, metadata=url_parameter(INITIAL_MAX_STREAM_DATA_BIDI_LOCAL_KEY)
+    )
+    initial_max_stream_data_bidi_remote: int | None = attrs.field(
+        default=None, validator=positive, metadata=url_parameter(INITIAL_MAX_STREAM_DATA_BIDI_REMOTE_KEY)
     )
     max_concurrent_uni_streams: int | None = attrs.field(
         default=None,
@@ -213,6 +257,23 @@ class OpenAPIConfig:
         enabled: Whether the document is served; ``None`` means no.
         path: The path the document and its viewers are served under;
             ``None`` means ``/dubbo/openapi``.
+        cache: Reuse the document until routes change, true by default.
+        info_contact_name: Contact name in the document.
+        info_contact_email: Contact email.
+        info_contact_url: Contact URL.
+        external_docs_url: Further documentation for the API.
+        external_docs_description: Label for the external documentation.
+        groups: Limit the document to these service groups.
+        versions: Limit the document to these service versions.
+        interfaces: Limit the document to these interfaces.
+        name_strategy: Use qualified operation IDs by default or the
+            wire method name with "default". Explicit route IDs win.
+        default_consumes_media_types: Accepted JSON request media types to
+            document. Form bodies retain their own media type.
+        default_http_status_codes: Additional response codes for routes
+            without explicit responses. The route's success code is retained.
+        default_http_methods: Methods to document on default routes, POST
+            by default. GET and POST are available.
         info_title: The title of the document; ``None`` means
             ``Dubbo OpenAPI``.
         info_version: The version of the document; ``None`` means ``1.0.0``.
@@ -241,6 +302,43 @@ class OpenAPIConfig:
 
     enabled: bool | None = attrs.field(default=None, metadata=url_parameter(OPENAPI_ENABLED_KEY))
     path: str | None = attrs.field(default=None, metadata=url_parameter(OPENAPI_PATH_KEY))
+    cache: bool | None = attrs.field(default=None, metadata=url_parameter(OPENAPI_CACHE_KEY))
+    info_contact_name: str | None = attrs.field(default=None, metadata=url_parameter(OPENAPI_INFO_CONTACT_NAME_KEY))
+    info_contact_url: str | None = attrs.field(default=None, metadata=url_parameter(OPENAPI_INFO_CONTACT_URL_KEY))
+    info_contact_email: str | None = attrs.field(default=None, metadata=url_parameter(OPENAPI_INFO_CONTACT_EMAIL_KEY))
+    external_docs_description: str | None = attrs.field(
+        default=None, metadata=url_parameter(OPENAPI_EXTERNAL_DOCS_DESCRIPTION_KEY)
+    )
+    external_docs_url: str | None = attrs.field(default=None, metadata=url_parameter(OPENAPI_EXTERNAL_DOCS_URL_KEY))
+    groups: tuple[str, ...] | None = attrs.field(
+        default=None, converter=converters.optional(tuple), metadata=url_parameter(OPENAPI_GROUPS_KEY, ",".join)
+    )
+    versions: tuple[str, ...] | None = attrs.field(
+        default=None, converter=converters.optional(tuple), metadata=url_parameter(OPENAPI_VERSIONS_KEY, ",".join)
+    )
+    interfaces: tuple[str, ...] | None = attrs.field(
+        default=None, converter=converters.optional(tuple), metadata=url_parameter(OPENAPI_INTERFACES_KEY, ",".join)
+    )
+    name_strategy: str | None = attrs.field(
+        default=None,
+        validator=validators.optional(validators.in_(("qualified", "default"))),
+        metadata=url_parameter(OPENAPI_NAME_STRATEGY_KEY),
+    )
+    default_consumes_media_types: tuple[str, ...] | None = attrs.field(
+        default=None,
+        converter=converters.optional(tuple),
+        metadata=url_parameter(OPENAPI_DEFAULT_CONSUMES_MEDIA_TYPES_KEY, ",".join),
+    )
+    default_http_status_codes: tuple[str, ...] | None = attrs.field(
+        default=None,
+        converter=converters.optional(tuple),
+        metadata=url_parameter(OPENAPI_DEFAULT_HTTP_STATUS_CODES_KEY, ",".join),
+    )
+    default_http_methods: tuple[str, ...] | None = attrs.field(
+        default=None,
+        converter=converters.optional(tuple),
+        metadata=url_parameter(OPENAPI_DEFAULT_HTTP_METHODS_KEY, ",".join),
+    )
     info_title: str | None = attrs.field(default=None, metadata=url_parameter(OPENAPI_INFO_TITLE_KEY))
     info_version: str | None = attrs.field(default=None, metadata=url_parameter(OPENAPI_INFO_VERSION_KEY))
     info_description: str | None = attrs.field(default=None, metadata=url_parameter(OPENAPI_INFO_DESCRIPTION_KEY))
@@ -265,6 +363,14 @@ class RestConfig:
     Attributes:
         enabled: Whether a server serves methods over plain HTTP; ``None``
             means no.
+        case_sensitive_match: Match literal path segments exactly by default.
+        trailing_slash_match: Ignore a trailing slash by default.
+        suffix_pattern_match: Try a JSON suffix after exact routing fails.
+        format_parameter_name: Query parameter selecting the response
+            format. Only JSON is available.
+        disallowed_content_types: Reject these request media types before
+            dispatch, ignoring case and media type parameters.
+        openapis: Additional independently enabled documents keyed by name.
         enable_default_mapping: Whether a method without a route is served
             on ``/{interface}/{method}``; ``None`` means yes.
         cors: Which web pages of other origins may call the methods.
@@ -274,6 +380,18 @@ class RestConfig:
     ``triple.rest.enabled``.
     """
 
+    case_sensitive_match: bool | None = attrs.field(default=None, metadata=url_parameter(REST_CASE_SENSITIVE_MATCH_KEY))
+    trailing_slash_match: bool | None = attrs.field(default=None, metadata=url_parameter(REST_TRAILING_SLASH_MATCH_KEY))
+    suffix_pattern_match: bool | None = attrs.field(default=None, metadata=url_parameter(REST_SUFFIX_PATTERN_MATCH_KEY))
+    format_parameter_name: str | None = attrs.field(
+        default=None, metadata=url_parameter(REST_FORMAT_PARAMETER_NAME_KEY)
+    )
+    disallowed_content_types: tuple[str, ...] | None = attrs.field(
+        default=None,
+        converter=converters.optional(tuple),
+        metadata=url_parameter(REST_DISALLOWED_CONTENT_TYPES_KEY, ",".join),
+    )
+    openapis: dict[str, OpenAPIConfig] = attrs.field(factory=dict, metadata=url_nested(OPENAPIS_KEY))
     enabled: bool | None = attrs.field(default=None, metadata=url_parameter(REST_ENABLED_KEY))
     enable_default_mapping: bool | None = attrs.field(default=None, metadata=url_parameter(REST_DEFAULT_MAPPING_KEY))
     cors: CorsConfig = attrs.field(factory=CorsConfig, metadata=url_nested(CORS_KEY))
@@ -289,6 +407,25 @@ class TripleConfig:
     a reference, to the consumer.
 
     Attributes:
+        content_type: Triple request media type. A call or method can override it.
+        content_types: Triple media types accepted on this service, intersected with outer settings.
+        http_version: HTTP version for Triple calls. Only unary HTTP formats allow "1.1".
+        max_body_size: Bytes per HTTP request body, defaulting to the
+            receive message limit. Independent of gRPC message framing.
+        max_response_body_size: Bytes per HTTP response body or gRPC
+            response message, unlimited by default.
+        max_send_message_size: Bytes per outgoing gRPC message, checked
+            before and after compression. Defaults to unlimited.
+        enable_push: Advertise HTTP/2 push support to the server. Off by
+            default. Pushed responses have no RPC caller and are discarded.
+        window_update_ratio: Fraction of the initial HTTP/2 window consumed
+            before returning credit in batches. The engine can coalesce
+            updates. Leave unset to return each read immediately.
+        header_table_size: Bytes for the HTTP/2 HPACK dynamic table.
+        max_frame_size: HTTP/2 frame payload limit from 16384 to 16777215 bytes.
+        max_header_size: HTTP/1 head limit in bytes, including the request line.
+        max_initial_line_length: HTTP/1 request line limit excluding CRLF, in bytes.
+        max_chunk_size: Bytes per HTTP/1 read from the socket after protocol detection.
         max_receive_message_size: Bytes of the largest message received;
             ``None`` means 4 MiB.
         compressor: Name of the compression of the messages sent, such as
@@ -311,6 +448,7 @@ class TripleConfig:
         connect_timeout: Seconds a caller waits for a connection to be
             established before the call fails as unavailable; ``None``
             means 3.
+        verbose: Log route selection and rejection status without request data.
         health_enabled: Whether a server also serves
             ``grpc.health.v1.Health``; ``None`` means no.
         reflection_enabled: Whether a server also serves
@@ -330,6 +468,39 @@ class TripleConfig:
         ValueError: A parameter is one that a field sets.
     """
 
+    content_type: str | None = attrs.field(default=None, converter=converters.optional(media_type))
+    content_types: tuple[str, ...] | None = attrs.field(default=None, converter=converters.optional(media_types))
+    http_version: str | None = attrs.field(default=None, validator=validators.optional(validators.in_(("1.1", "2"))))
+    max_body_size: int | None = attrs.field(default=None, validator=positive, metadata=url_parameter(MAX_BODY_SIZE_KEY))
+    max_chunk_size: int | None = attrs.field(
+        default=None, validator=positive, metadata=url_parameter(MAX_CHUNK_SIZE_KEY)
+    )
+    max_header_size: int | None = attrs.field(
+        default=None, validator=positive, metadata=url_parameter(MAX_HEADER_SIZE_KEY)
+    )
+    max_initial_line_length: int | None = attrs.field(
+        default=None, validator=positive, metadata=url_parameter(MAX_INITIAL_LINE_LENGTH_KEY)
+    )
+    max_response_body_size: int | None = attrs.field(
+        default=None, validator=positive, metadata=url_parameter(MAX_RESPONSE_BODY_SIZE_KEY)
+    )
+    max_send_message_size: int | None = attrs.field(
+        default=None, validator=positive, metadata=url_parameter(MAX_SEND_MESSAGE_SIZE_KEY)
+    )
+    enable_push: bool | None = attrs.field(default=None, metadata=url_parameter(ENABLE_PUSH_KEY))
+    window_update_ratio: float | None = attrs.field(
+        default=None,
+        validator=validators.optional([validators.gt(0), validators.le(1)]),
+        metadata=url_parameter(WINDOW_UPDATE_RATIO_KEY),
+    )
+    header_table_size: int | None = attrs.field(
+        default=None, validator=non_negative, metadata=url_parameter(HEADER_TABLE_SIZE_KEY)
+    )
+    max_frame_size: int | None = attrs.field(
+        default=None,
+        validator=validators.optional([validators.ge(16384), validators.le(16777215)]),
+        metadata=url_parameter(MAX_FRAME_SIZE_KEY),
+    )
     max_receive_message_size: int | None = attrs.field(
         default=None, validator=positive, metadata=url_parameter(MAX_RECEIVE_MESSAGE_SIZE_KEY)
     )
@@ -355,6 +526,7 @@ class TripleConfig:
     connect_timeout: float | None = attrs.field(
         default=None, validator=positive, metadata=url_parameter(CONNECT_TIMEOUT_KEY, to_milliseconds)
     )
+    verbose: bool | None = attrs.field(default=None, metadata=url_parameter(VERBOSE_KEY))
     health_enabled: bool | None = attrs.field(default=None, metadata=url_parameter(HEALTH_ENABLED_KEY))
     reflection_enabled: bool | None = attrs.field(default=None, metadata=url_parameter(REFLECTION_ENABLED_KEY))
     http3: Http3Config = attrs.field(factory=Http3Config, metadata=url_nested(HTTP3_KEY))

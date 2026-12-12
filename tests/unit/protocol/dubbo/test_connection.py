@@ -55,7 +55,12 @@ class _Transport(asyncio.Transport):
 
 
 def _connection(
-    transport: asyncio.Transport, frames: list[bytes], *, pause_reading: bool = False, on_frame: Any = None
+    transport: asyncio.Transport,
+    frames: list[bytes],
+    *,
+    pause_reading: bool = False,
+    on_frame: Any = None,
+    buffer_size: int = 65536,
 ) -> DubboConnection:
     connection = DubboConnection(
         on_frame=on_frame or (lambda _connection, _flags, _status, _request_id, body: frames.append(body)),
@@ -66,6 +71,7 @@ def _connection(
         idle_timeout=60.0,
         max_body=8 * 1024 * 1024,
         pause_reading=pause_reading,
+        buffer_size=buffer_size,
     )
     connection.connection_made(transport)
     return connection
@@ -319,3 +325,18 @@ def test_the_idle_timeout_of_a_connection_is_three_heartbeats_unless_set() -> No
     settings = ConnectionSettings.from_url(URL.parse("dubbo://127.0.0.1:1/test.Greeter?heartbeat=20000"))
 
     assert (settings.heartbeat, settings.idle_timeout) == (20.0, 60.0)
+
+
+@pytest.mark.parametrize("size", [1, 7, 33])
+async def test_read_buffers_smaller_than_a_frame_do_not_truncate_it(size):
+    frames = []
+    settings = ConnectionSettings.from_url(URL.parse(f"dubbo://127.0.0.1:1/x?buffer={size}&keep.alive=true"))
+    assert settings.keep_alive is True
+    connection = _connection(_Transport(), frames, buffer_size=settings.buffer)
+    body = b"abc" * 100
+    data = (struct.pack(">HBBqI", 0xDABB, 0xC2, 0, 1, len(body)) + body) * 2
+    for offset in range(0, len(data), size):
+        assert len(connection.get_buffer(-1)) == size
+        _receive(connection, data[offset : offset + size])
+    assert frames == [body, body]
+    connection.connection_lost(None)

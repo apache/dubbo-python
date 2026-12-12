@@ -26,21 +26,19 @@ from typing import TYPE_CHECKING, Self, cast
 import anyio
 from anyio.abc import TaskGroup
 
-from dubbo.constants import DEFAULT_SHUTWAIT, HTTP3_KEY, SHUTWAIT_KEY
+from dubbo.constants import ACCEPTS_KEY, DEFAULT_SHUTWAIT, DUBBO_MAGIC, HTTP3_KEY, KEEP_ALIVE_KEY, SHUTWAIT_KEY
 from dubbo.transport.http.alt_svc import AltService, format_alt_svc
 from dubbo.transport.http.base import HttpServer
-from dubbo.transport.http.h1.aio.connection import AioH1Connection
 from dubbo.transport.http.h1.aio.server import AioH1Connections, first_bytes_timeouts
 from dubbo.transport.http.h1.base import H1ExchangeHandler
-from dubbo.transport.http.h2.aio.connection import AioH2Connection
 from dubbo.transport.http.h2.aio.server import AioH2Connections
 from dubbo.transport.http.h2.base import H2StreamHandler
 from dubbo.transport.http.h3.base import H3StreamHandler
-from dubbo.transport.listener import abort_handshakes, create_listener, stop_listening
+from dubbo.transport.listener import SharedPort, abort_handshakes, create_listener, stop_listening
 from dubbo.transport.tls import get_ssl_context, ssl_handshake_timeout
-from dubbo.url import URL
+from dubbo.url import SHARED_PORT, URL
 from dubbo.utils import join_shielded, join_shutdown, release_shield, wait_then_cancel
-from dubbo.utils.converters import milliseconds
+from dubbo.utils.converters import boolean, milliseconds
 
 if TYPE_CHECKING:
     from dubbo.transport.http.h3.aio.server import AioH3Connections
@@ -93,8 +91,14 @@ class AioHttpServer(HttpServer):
         if url.host is None or url.port is None:
             raise ValueError(f"an HTTP server needs a host and a port: {url}")
 
+        self._keep_alive = url.get_parameter(KEEP_ALIVE_KEY, boolean, None)
         self._host = url.host
         self._port = url.port
+        shared = url.attributes.get(SHARED_PORT)
+        self._shared = shared if isinstance(shared, SharedPort) else None
+        self._accepts = url.get_parameter(ACCEPTS_KEY, int, 0)
+        if self._accepts < 0:
+            raise ValueError("accepts must be non-negative")
         self._shutwait = url.get_parameter(SHUTWAIT_KEY, milliseconds, DEFAULT_SHUTWAIT)
 
         # TLS offers HTTP/2 first.
@@ -196,9 +200,16 @@ class AioHttpServer(HttpServer):
         for attempt in range(1, attempts + 1):
             # Accepting waits until the server owns the listener.
             listener, address = await create_listener(
-                self._create_connection, self._host, self._port, self._ssl_context, self._ssl_handshake_timeout
+                self._create_connection,
+                self._host,
+                self._port,
+                self._ssl_context,
+                self._ssl_handshake_timeout,
+                keep_alive=self._keep_alive,
             )
             self._listener, self._address = listener, address
+            if self._shared is not None:
+                self._shared.address = address
             if h3 is None:
                 return
 
@@ -243,6 +254,8 @@ class AioHttpServer(HttpServer):
             self._h2_connections,
             first_bytes_timeout=self._first_bytes_timeout,
             preface_timeout=self._preface_timeout,
+            shared=self._shared,
+            accepts=self._accepts,
         )
 
     def _handlers(self) -> set[asyncio.Task[None]]:
@@ -333,7 +346,7 @@ async def _stop_listening(listener: asyncio.Server, task_group: TaskGroup) -> No
 
 
 class _Detector(asyncio.BufferedProtocol):
-    """Hands a TCP connection to HTTP/2 or HTTP/1.1: by ALPN over TLS, else by whether it opens with the HTTP/2 preface.
+    """Hand a TCP connection to HTTP/2, HTTP/1.1 or the Dubbo server on a shared port.
 
     Over TLS, HTTP/2 needs ALPN to select ``h2``, RFC 9113 section 3.3; a
     connection that selects nothing gets HTTP/1.1.
@@ -355,6 +368,8 @@ class _Detector(asyncio.BufferedProtocol):
         *,
         first_bytes_timeout: float,
         preface_timeout: float,
+        shared: SharedPort | None = None,
+        accepts: int = 0,
     ) -> None:
         self._detecting = detecting
         self._h1_connections = h1
@@ -363,21 +378,31 @@ class _Detector(asyncio.BufferedProtocol):
         self._preface_timeout = preface_timeout
         self._buffer = bytearray(len(_PREFACE))
         self._received = 0
-        self._chosen: AioH1Connection | AioH2Connection | None = None
+        self._shared = shared
+        self._accepts = accepts
+        self._chosen: asyncio.BufferedProtocol | None = None
         self._timer: asyncio.TimerHandle | None = None
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self._transport = cast(asyncio.Transport, transport)
+        if self._accepts:
+            count = len(self._detecting) + self._h1_connections.connection_count + len(self._h2_connections.connections)
+            if self._shared is not None:
+                count += self._shared.dubbo_connections
+            if count >= self._accepts:
+                transport.close()
+                return
         if self._h1_connections.closing:
             transport.close()
             return
 
         # Over TLS, ALPN picks the version, HTTP/1.1 without it; in cleartext, the first bytes tell.
         ssl_object = transport.get_extra_info("ssl_object")
+        self._tls = ssl_object is not None
         alpn = None if ssl_object is None else ssl_object.selected_alpn_protocol()
         if alpn == "h2":
             self._hand_over(self._h2_connections.create_connection(self._first_bytes_timeout))
-        elif ssl_object is not None:
+        elif ssl_object is not None and (self._shared is None or alpn == "http/1.1"):
             self._hand_over(self._h1_connections.create_connection())
         else:
             self._detecting.add(self)
@@ -385,7 +410,7 @@ class _Detector(asyncio.BufferedProtocol):
 
     def get_buffer(self, sizehint: int) -> memoryview:
         if self._chosen is not None:
-            return self._chosen.get_buffer(sizehint)
+            return memoryview(self._chosen.get_buffer(sizehint))
         return memoryview(self._buffer)[self._received :]
 
     def buffer_updated(self, nbytes: int) -> None:
@@ -396,7 +421,15 @@ class _Detector(asyncio.BufferedProtocol):
         start = self._received
         self._received = end = start + nbytes
 
-        if self._buffer[start:end] != _PREFACE[start:end]:
+        if self._shared is not None and self._buffer[0] == DUBBO_MAGIC >> 8:
+            if end < 2:
+                self._cancel_timer()
+                self._arm_timer(self._preface_timeout)
+            elif self._buffer[1] == DUBBO_MAGIC & 0xFF and self._shared.dubbo is not None:
+                self._hand_over(self._shared.dubbo())
+            else:
+                self.close()
+        elif self._tls or self._buffer[start:end] != _PREFACE[start:end]:
             self._hand_over(self._h1_connections.create_connection())
         elif end == len(_PREFACE):
             # The SETTINGS that end the preface get the time of a request head too.
@@ -420,7 +453,7 @@ class _Detector(asyncio.BufferedProtocol):
     def abort(self) -> None:
         self._transport.abort()
 
-    def _hand_over(self, protocol: AioH1Connection | AioH2Connection) -> None:
+    def _hand_over(self, protocol: asyncio.BufferedProtocol) -> None:
         """Make ``protocol`` the connection's, replaying to it the bytes read so far."""
         self._cancel_timer()
         self._detecting.discard(self)
@@ -430,10 +463,14 @@ class _Detector(asyncio.BufferedProtocol):
         transport.set_protocol(protocol)
         protocol.connection_made(transport)
 
-        received = self._received
-        if received and not transport.is_closing():
-            memoryview(protocol.get_buffer(received))[:received] = self._buffer[:received]
-            protocol.buffer_updated(received)
+        offset = 0
+        while offset < self._received and not transport.is_closing():
+            remaining = self._received - offset
+            target = memoryview(protocol.get_buffer(remaining))[:remaining]
+            end = offset + len(target)
+            target[:] = self._buffer[offset:end]
+            protocol.buffer_updated(len(target))
+            offset = end
 
     def _arm_timer(self, timeout: float) -> None:
         if timeout != math.inf:

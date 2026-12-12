@@ -18,9 +18,24 @@
  */
 package org.apache.dubbo.samples;
 
-/** Finds users; served over the Dubbo protocol, in Hessian 2. */
+import java.util.List;
+import java.util.Map;
+
+/** Finds users over Dubbo or Triple with Hessian 2. */
 public interface UserService {
 
     /** Returns the user of the ID, or fails if there is none. */
     User getUser(long id);
+
+    enum Role { READER, WRITER }
+
+    String pick(int value);
+    String pick(long value);
+    String pick(Integer value);
+    String pick(String name, int count);
+    String pick(User user);
+    String pick(Map<String, String> fields);
+    String pick(List<String> names);
+    String pick(String[] names);
+    Role pick(Role role);
 }

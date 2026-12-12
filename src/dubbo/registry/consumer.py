@@ -17,41 +17,64 @@
 
 """How a registry gives a reference the providers it holds, selected and completed, and holds the reference as a consumer."""
 
+import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Iterable, Mapping
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
 
+import anyio
 import attrs
+from anyio.abc import TaskStatus
 
 from dubbo.cluster.configurator import Overrides
 from dubbo.constants import (
     APPLICATION_KEY,
+    APPLICATION_VERSION_KEY,
+    AUTH_KEY,
+    AUTHENTICATOR_KEY,
     CATEGORY_KEY,
     CHECK_KEY,
     CONSUMERS_CATEGORY,
     DUBBO_VERSION_KEY,
+    EXT_PROTOCOL_KEY,
     GENERIC_KEY,
     GROUP_KEY,
     INTERFACE_KEY,
+    IS_EXTRA_KEY,
+    LAYER_KEY,
     METHODS_KEY,
+    OWNER_KEY,
+    PREFER_SERIALIZATION_KEY,
+    PREFERRED_PROTOCOL_KEY,
+    PROTOCOL_KEY,
     PROVIDERS_CATEGORY,
     RELEASE_KEY,
     REMOTE_APPLICATION_KEY,
+    SERIALIZATION_KEY,
     SIDE_KEY,
     TAG_KEY,
     TIMESTAMP_KEY,
+    TRI_CONTENT_TYPE_KEY,
+    TRI_CONTENT_TYPES_KEY,
+    TRI_HTTP1_PORT_KEY,
+    TRI_HTTP_VERSION_KEY,
+    URL_MERGE_PROCESSOR_KEY,
     VERSION_KEY,
 )
 from dubbo.extension import extensions
 from dubbo.protocol import Protocol
+from dubbo.protocol.media import http1_port
 from dubbo.rpc.definition import Service
 from dubbo.url import CONFIG_CENTER_URL, PROVIDER_URL, URL
-from dubbo.utils import Latest, create_background_task_group
+from dubbo.utils import Latest, backoff, create_background_task_group
 from dubbo.utils.converters import comma_separated, is_true
 
-from .base import RegistryMode, get_interface_registry, registry_mode
+from .base import RegistryMode, URLMergeProcessor, get_interface_registry, registry_mode
 from .registration import published_parameters, registered_parameters, registers, simplified
+from .retry import Deferred, check_center
 
 __all__ = ["Consumer", "register_consumer"]
+
+_logger = logging.getLogger(__name__)
 
 _ENABLED_KEY = "enabled"
 _DISABLED_KEY = "disabled"
@@ -68,7 +91,15 @@ _PROVIDER_FIRST = (
     _DISABLED_KEY,
 )
 # Parameters of the URL of a reference that its registered consumer URL publishes.
-_CONSUMER_PUBLISHED_KEYS = (APPLICATION_KEY, GROUP_KEY, VERSION_KEY, TAG_KEY)
+_CONSUMER_PUBLISHED_KEYS = (
+    APPLICATION_KEY,
+    APPLICATION_VERSION_KEY,
+    GROUP_KEY,
+    VERSION_KEY,
+    TAG_KEY,
+    LAYER_KEY,
+    OWNER_KEY,
+)
 # Parameters that simplified consumer URLs keep.
 _CONSUMER_KEYS = frozenset(
     {APPLICATION_KEY, VERSION_KEY, GROUP_KEY, DUBBO_VERSION_KEY, RELEASE_KEY, CATEGORY_KEY, CHECK_KEY}
@@ -85,6 +116,7 @@ class Consumer:
         version: Version of the service; ``*`` accepts any.
         parameters: Parameters of the calls, which provider URLs take.
         attributes: Attributes of the reference, which provider URLs take.
+        java_interface: Additional name to discover for Triple providers.
     """
 
     interface: str
@@ -92,6 +124,36 @@ class Consumer:
     version: str | None
     parameters: Mapping[str, str]
     attributes: Mapping[str, object] = attrs.field(factory=dict)
+    java_interface: str | None = None
+
+    _processor: URLMergeProcessor | None = attrs.field(default=None, init=False, eq=False, repr=False)
+
+    def __attrs_post_init__(self) -> None:
+        name = self.parameters.get(URL_MERGE_PROCESSOR_KEY, "default")
+        if name != "default":
+            object.__setattr__(self, "_processor", extensions.get(URLMergeProcessor, name)())
+
+    def accepts_protocol(self, protocol: str) -> bool:
+        """Return whether the reference allows a direct or discovered provider of this protocol."""
+        wanted = comma_separated(self.parameters.get(PROTOCOL_KEY, ""))
+        return not wanted or "*" in wanted or protocol in wanted
+
+    def select_protocol(self, provider: URL) -> URL | None:
+        """Resolve a shared port before opening connections. An explicit protocol takes precedence."""
+        offered = provider.parameters
+        extra = comma_separated(offered.get(EXT_PROTOCOL_KEY, ""))
+        wanted = comma_separated(self.parameters.get(PROTOCOL_KEY, ""))
+        preferred = offered.get(PREFERRED_PROTOCOL_KEY)
+        if wanted and "*" not in wanted:
+            for name in wanted:
+                if name == provider.protocol or name in extra:
+                    return provider if name == provider.protocol else provider.replace(protocol=name)
+            return None
+        if preferred and preferred in extra:
+            return provider.replace(protocol=preferred)
+        if is_true(offered.get(IS_EXTRA_KEY)) and preferred != provider.protocol:
+            return None
+        return provider
 
     def prepare(self, provider: URL) -> URL | None:
         """Return the URL to call ``provider`` with, or ``None`` if it does not serve this service.
@@ -105,9 +167,16 @@ class Consumer:
         ``remote.application``. The attribute ``PROVIDER_URL`` keeps
         ``provider`` as it is, with every parameter.
         """
-        if not self._accepts(provider):
+        selected = self.select_protocol(provider)
+        if selected is None:
             return None
-        return self._call_url(provider, published_parameters(provider.parameters), named_by_provider=True)
+        reason = self._rejection(selected)
+        if reason is not None:
+            _logger.debug(
+                "Excluded %s://%s for %s due to %s", provider.protocol, provider.address, self.interface, reason
+            )
+            return None
+        return self._call_url(selected, published_parameters(selected.parameters), named_by_provider=True)
 
     def direct(self, provider: URL) -> URL:
         """Return the URL to call ``provider``, a provider the reference names itself, with.
@@ -162,8 +231,36 @@ class Consumer:
     def _call_url(self, provider: URL, parameters: dict[str, str], *, named_by_provider: bool) -> URL:
         """Return the URL to call ``provider`` with, from the provider's ``parameters``, as `prepare` and `direct` tell."""
         offered = provider.parameters
-        parameters |= {key: value for key, value in self.parameters.items() if key != TAG_KEY}
+        local = {key: value for key, value in self.parameters.items() if key != TAG_KEY}
+        # Only the local reference selects an extension. The endpoint and
+        # its identity still come from the selected provider.
+        if self._processor is None:
+            parameters |= local
+        else:
+            parameters = dict(self._processor.merge(parameters, local))
+            for key in _PROVIDER_FIRST:
+                if key not in offered:
+                    parameters.pop(key, None)
+            if not named_by_provider:
+                for key in (GROUP_KEY, VERSION_KEY):
+                    if key in self.parameters:
+                        parameters[key] = self.parameters[key]
+        for key in (AUTH_KEY, AUTHENTICATOR_KEY, URL_MERGE_PROCESSOR_KEY):
+            parameters.pop(key, None)
+            if key in self.parameters:
+                parameters[key] = self.parameters[key]
         parameters |= {key: offered[key] for key in _PROVIDER_FIRST if key in offered}
+        # Request options are local. Registry snapshots only narrow the available formats.
+        if named_by_provider:
+            for key in tuple(parameters):
+                if key in (TRI_CONTENT_TYPE_KEY, TRI_HTTP_VERSION_KEY) or key.endswith("." + TRI_CONTENT_TYPE_KEY):
+                    parameters.pop(key)
+            for key, value in self.parameters.items():
+                if key in (TRI_CONTENT_TYPE_KEY, TRI_HTTP_VERSION_KEY) or key.endswith("." + TRI_CONTENT_TYPE_KEY):
+                    parameters[key] = value
+        if SERIALIZATION_KEY in self.parameters:
+            # An explicit reference setting takes precedence over advertised preferences.
+            parameters.pop(PREFER_SERIALIZATION_KEY, None)
         # The group and version only choose providers; a call names those of the provider, none when it has none.
         if named_by_provider:
             for key in (GROUP_KEY, VERSION_KEY):
@@ -172,10 +269,17 @@ class Consumer:
         if APPLICATION_KEY in offered:
             parameters[REMOTE_APPLICATION_KEY] = offered[APPLICATION_KEY]
 
+        port = provider.port
+        if provider.protocol == "tri" and parameters.get(TRI_HTTP_VERSION_KEY) == "1.1":
+            target = offered.get(TRI_HTTP1_PORT_KEY)
+            if target is not None and TRI_CONTENT_TYPES_KEY + ".h1" in offered:
+                # A malformed port only disqualifies this endpoint for HTTP/1.1 in the media router.
+                with suppress(ValueError):
+                    port = http1_port(target)
         return URL(
             protocol=provider.protocol,
             host=provider.host,
-            port=provider.port,
+            port=port,
             path=provider.path or self.interface,
             parameters=parameters,
             attributes={**self.attributes, PROVIDER_URL: provider},
@@ -192,26 +296,43 @@ class Consumer:
 
         return prepare
 
-    def _accepts(self, provider: URL) -> bool:
+    def _rejection(self, provider: URL) -> str | None:
         parameters = provider.parameters
-        if (parameters.get(INTERFACE_KEY) or provider.path) != self.interface:
-            return False
+        interface = parameters.get(INTERFACE_KEY) or provider.path
+        if interface != self.interface and not (provider.protocol == "tri" and interface == self.java_interface):
+            return "interface mismatch"
         if parameters.get(CATEGORY_KEY, PROVIDERS_CATEGORY) != PROVIDERS_CATEGORY:
-            return False
-        if provider.host is None or provider.protocol not in extensions.names(Protocol):
-            return False
+            return "category mismatch"
+        if provider.host is None:
+            return "missing host"
+        if not self.accepts_protocol(provider.protocol):
+            return "protocol mismatch"
+        if provider.protocol not in extensions.names(Protocol):
+            return "unsupported protocol"
+        if not _group_accepts(self.group, parameters.get(GROUP_KEY)):
+            return "group mismatch"
+        if self.version != "*" and (self.version or "") != parameters.get(VERSION_KEY, ""):
+            return "version mismatch"
 
-        return _group_accepts(self.group, parameters.get(GROUP_KEY)) and (
-            self.version == "*" or (self.version or "") == parameters.get(VERSION_KEY, "")
-        )
+        return None
 
 
 def _enabled(url: URL) -> bool:
     """Return whether the provider ``url`` takes calls: by ``disabled`` if it has one, else by ``enabled``, true when absent."""
     parameters = url.parameters
-    if _DISABLED_KEY in parameters:
-        return not is_true(parameters[_DISABLED_KEY])
-    return is_true(parameters.get(_ENABLED_KEY, "true"))
+    enabled = (
+        not is_true(parameters[_DISABLED_KEY])
+        if _DISABLED_KEY in parameters
+        else is_true(parameters.get(_ENABLED_KEY, "true"))
+    )
+    _logger.debug(
+        "%s %s://%s for %s",
+        "Selected" if enabled else "Excluded disabled provider",
+        url.protocol,
+        url.address,
+        parameters.get(INTERFACE_KEY) or url.path,
+    )
+    return enabled
 
 
 def _group_accepts(wanted: str | None, group: str | None) -> bool:
@@ -239,12 +360,34 @@ async def register_consumer(
     async with AsyncExitStack() as stack:
         for registry in registries:
             if registers(registry) and registry_mode(registry) is not RegistryMode.INSTANCE:
-                interface_registry = await get_interface_registry(registry)
-                await stack.enter_async_context(
-                    interface_registry.register(_registered_consumer_url(consumer, registry))
-                )
+                registered = _registered_consumer_url(consumer, registry)
+                task_group = await stack.enter_async_context(create_background_task_group())
+                stack.callback(task_group.cancel_scope.cancel)
+                await task_group.start(_register, registry, registered)
 
         yield
+
+
+async def _register(registry: URL, url: URL, *, task_status: TaskStatus[None]) -> None:
+    """Keep this consumer registered, retrying an unavailable optional registry."""
+    delays = backoff()
+    started = False
+    while True:
+        try:
+            async with AsyncExitStack() as stack:
+                with check_center(registry):
+                    client = await get_interface_registry(registry)
+                    await stack.enter_async_context(client.register(url))
+                if not started:
+                    task_status.started()
+                await anyio.sleep_forever()
+        except Deferred as error:
+            if not started:
+                task_status.started()
+                started = True
+            delay = next(delays)
+            _logger.warning("%s, retrying consumer registration in %.1f seconds", error, delay)
+            await anyio.sleep(delay)
 
 
 def _consumer_url(url: URL, methods: Collection[str], *, generic: str | None) -> URL:

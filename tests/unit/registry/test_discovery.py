@@ -96,19 +96,29 @@ async def test_an_unreadable_revision_is_read_again_without_watching_the_registr
     assert all(each == [URL.parse("tri://10.0.0.5:50051/test.Greeter")] for each in seen)
 
 
-async def test_an_unreadable_new_revision_keeps_the_last_urls_until_the_instance_leaves(isolated_extensions):
+@pytest.mark.parametrize("change", ["leaves", "endpoints", "expires", "unresponsive", "recovers"])
+async def test_only_an_unchanged_endpoint_can_keep_its_urls_during_a_metadata_outage(
+    isolated_extensions, change, monkeypatch
+):
+    # The suite bounds each test at ten virtual seconds.
+    monkeypatch.setattr(discovery, "_STALE_TIMEOUT", 3.0)
+    monkeypatch.setattr(discovery, "backoff", lambda: iter([0.5] * 20))
     info = MetadataInfo.from_services(
         "demo", [ServiceInfo(name="test.Greeter", protocol="tri", port=50051, path="test.Greeter")]
     )
-    failed = anyio.Event()
+    available = anyio.Event()
     snapshots = Latest()
 
-    def instance(revision):
+    def instance(revision, port=50051):
         return ServiceInstance(
             app="demo",
             host="10.0.0.5",
             port=50051,
-            metadata={"dubbo.metadata.revision": revision, "dubbo.metadata.storage-type": "remote"},
+            metadata={
+                "dubbo.metadata.revision": revision,
+                "dubbo.metadata.storage-type": "remote",
+                "dubbo.endpoints": f'[{{"protocol":"tri","port":{port}}}]',
+            },
         )
 
     class Instances(Resource):
@@ -121,10 +131,15 @@ async def test_an_unreadable_new_revision_keeps_the_last_urls_until_the_instance
 
     class Report(Resource):
         async def get_app_metadata(self, app, revision):
-            if revision != info.revision:
-                failed.set()
+            if revision == info.revision:
+                return info
+            if change == "unresponsive":
+                await available.wait()
+            if not available.is_set():
                 raise OSError("unreachable")
-            return info
+            return MetadataInfo.from_services(
+                "demo", [ServiceInfo(name="test.Greeter", protocol="tri", port=50051, path="new")]
+            )
 
         async def aclose(self):
             pass
@@ -133,18 +148,34 @@ async def test_an_unreadable_new_revision_keeps_the_last_urls_until_the_instance
     extensions.register(MetadataReport, "memory", lambda url: Report())
     snapshots.publish([instance(info.revision)])
 
-    with anyio.fail_after(5):
+    with anyio.fail_after(6):
         async with ApplicationScope() as scope:
             url = URL.parse("memory://registry").replace(attributes={APPLICATION_SCOPE: scope})
             async with subscribe_by_instance(url, "test.Greeter", ["demo"]) as urls:
-                assert await anext(urls) == [URL.parse("tri://10.0.0.5:50051/test.Greeter")]
-
+                previous = [URL.parse("tri://10.0.0.5:50051/test.Greeter")]
+                assert await anext(urls) == previous
+                started = anyio.current_time()
                 snapshots.publish([instance("new")])
-                await failed.wait()
-                assert await anext(urls) == [URL.parse("tri://10.0.0.5:50051/test.Greeter")]
+                assert await anext(urls) == previous
 
-                snapshots.publish([])
-                assert await anext(urls) == []
+                if change in {"leaves", "endpoints"}:
+                    snapshots.publish([] if change == "leaves" else [instance("new", port=50052)])
+                    assert await anext(urls) == []
+                    assert anyio.current_time() == started
+                    return
+
+                if change == "expires":
+                    await anyio.sleep(2)
+                    snapshots.publish([instance("newer")])
+                    assert await anext(urls) == previous
+                if change != "recovers":
+                    assert await anext(urls) == []
+                    assert anyio.current_time() - started == pytest.approx(3)
+
+                available.set()
+                assert await anext(urls) == [URL.parse("tri://10.0.0.5:50051/new?interface=test.Greeter")]
+                if change == "recovers":
+                    assert anyio.current_time() - started < 3
 
 
 async def test_an_instance_that_does_not_change_keeps_the_same_urls_when_another_is_replaced(isolated_extensions):

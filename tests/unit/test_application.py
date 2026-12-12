@@ -39,7 +39,7 @@ from dubbo.config import (
 )
 from dubbo.config_center import ConfigCenter
 from dubbo.extension import ExtensionError, extensions
-from dubbo.protocol import Exporter, Protocol
+from dubbo.protocol import Exporter, Listener, Protocol
 from dubbo.rpc.context import serving
 from dubbo.rpc.invocation import Invoker
 
@@ -684,3 +684,104 @@ async def test_a_url_and_a_config_without_urls_agree_in_either_order(memory_prot
 
     async with app:
         assert await users.get_user(StringValue(value="7")) == StringValue(value="user 7")
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_export_and_provider_listeners_close_in_reverse_order_on_exit_and_startup_failure(memory_protocol, fail):
+    events = []
+
+    class Watch:
+        def __init__(self, url):
+            self.name = self.__class__.__name__
+            assert url.path == "com.example.UserService"
+
+        async def opened(self):
+            events.append("+" + self.name)
+            if self.name == "Local" and fail:
+                raise RuntimeError("opening listener")
+
+        async def closed(self):
+            events.append("-" + self.name)
+
+    class Local(Watch):
+        pass
+
+    class Client(Watch):
+        pass
+
+    for cls in (Watch, Local, Client):
+        extensions.register(Listener, cls.__name__, cls)
+    app = Dubbo(
+        APP,
+        env_prefix=None,
+        protocols={"memory": ProtocolConfig(name="memory")},
+        provider=ProviderConfig(listeners=("Watch",)),
+        consumer=ConsumerConfig(listeners=("Client",)),
+    )
+    app.export(UserServiceImpl(), config=ServiceConfig(listeners=("Local",)))
+    app.refer(UserService, url="memory://local:1")
+    if fail:
+        with pytest.raises(RuntimeError, match="opening listener"):
+            await app.__aenter__()
+        assert events == ["+Client", "+Watch", "+Local", "-Watch", "-Client"]
+    else:
+        async with app:
+            assert events == ["+Client", "+Watch", "+Local"]
+        assert events == ["+Client", "+Watch", "+Local", "-Local", "-Watch", "-Client"]
+
+
+@pytest.mark.parametrize("phase", ["refer", "export"])
+@pytest.mark.parametrize("fail", [False, True])
+async def test_parallel_startup_limits_work_and_closes_every_open_listener(phase, fail, memory_protocol):
+    active = peak = 0
+    opened = []
+    closed = []
+    app = Dubbo(
+        application=ApplicationConfig(name="parallel", refer_concurrency=2, export_concurrency=2),
+        protocols={"memory": ProtocolConfig(name="memory")},
+        env_prefix=None,
+    )
+
+    class Hold:
+        def __init__(self, url):
+            self.version = url.parameters["version"]
+
+        async def opened(self):
+            nonlocal active, peak
+            active += 1
+            peak = max(active, peak)
+            try:
+                assert not app.ready
+                await anyio.sleep(0.1)
+                if fail and self.version == "3":
+                    raise ValueError("cannot open 3")
+                opened.append(self.version)
+            finally:
+                active -= 1
+
+        async def closed(self):
+            closed.append(self.version)
+
+    extensions.register(Listener, "hold", Hold)
+    for version in ("1", "2", "3", "4"):
+        contract = dubbo.service(f"sample.Users{version}")(
+            type(f"Users{version}", (), {"get_user": UserServiceImpl.get_user})
+        )
+        if phase == "refer":
+            app.refer(contract, url="memory://local:1", config=ReferenceConfig(version=version, listeners=("hold",)))
+        else:
+            app.export(contract(), config=ServiceConfig(version=version, listeners=("hold",)))
+    if fail:
+        with pytest.raises((ConfigError, ValueError), match="cannot open 3"):
+            async with app:
+                pytest.fail("a failed startup became ready")
+    else:
+        async with app:
+            assert app.ready
+            assert sorted(opened) == ["1", "2", "3", "4"]
+            if phase == "export":
+                assert [url.parameters["version"] for url in app.exported_urls] == ["1", "2", "3", "4"]
+    assert peak == 2
+    assert active == 0
+    assert sorted(closed) == sorted(opened)
+    assert not app.running

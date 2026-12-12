@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
@@ -52,7 +53,7 @@ async def test_only_the_instances_of_mode_all_are_preferred_over_its_interfaces(
         return Cluster()
 
     monkeypatch.setattr(reference, "create_cluster", create_cluster)
-    monkeypatch.setattr(reference, "DynamicDirectory", lambda *args: None)
+    monkeypatch.setattr(reference, "DynamicDirectory", lambda *args, retry_first: None)
     monkeypatch.setattr(reference, "create_routers", lambda names, url: [])
     registry = URL.parse(f"memory://registry?register-mode={mode}").replace(attributes={APPLICATION_SCOPE: object()})
     consumer = Consumer(interface="test.Greeter", group=None, version=None, parameters={})
@@ -282,6 +283,15 @@ async def _two_registries(memory_zookeeper: Any, east: str, west: str) -> AsyncI
             yield invoker
 
 
+async def test_provider_updates_log_registry_addresses_without_connection_parameters(memory_zookeeper, caplog):
+    with caplog.at_level(logging.DEBUG, logger="dubbo.cluster.directory.dynamic"):
+        async with _two_registries(memory_zookeeper, "accessToken=private-east", "accessToken=private-west"):
+            pass
+
+    assert "zookeeper://127.0.0.1:2181" in caplog.text
+    assert "private-" not in caplog.text
+
+
 async def test_a_reference_to_several_registries_calls_the_one_in_the_zone_of_its_call(memory_zookeeper) -> None:
     zoned = Invocation(
         interface="test.Greeter",
@@ -294,6 +304,12 @@ async def test_a_reference_to_several_registries_calls_the_one_in_the_zone_of_it
         results = [(await invoker.invoke(zoned)).value for _ in range(4)]
 
     assert results == ["10.0.0.2"] * 4
+
+
+async def test_the_last_registry_selects_the_outer_cluster(memory_zookeeper) -> None:
+    async with _two_registries(memory_zookeeper, "cluster=unknown", "cluster=failfast") as invoker:
+        assert invoker.url.parameters["cluster"] == "failfast"
+        assert (await invoker.invoke(_GREET)).value in _HOSTS
 
 
 async def test_a_reference_to_several_registries_never_calls_one_that_weighs_nothing(memory_zookeeper) -> None:

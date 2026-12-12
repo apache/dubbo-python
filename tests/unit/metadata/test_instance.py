@@ -187,6 +187,37 @@ async def test_remote_metadata_is_read_from_the_report_at_the_revision_of_the_in
     assert (found, asked) == (expected, [("app", "r1")])
 
 
+async def test_only_the_exact_remote_revision_can_be_read_from_an_offline_cache(tmp_path):
+    class Report:
+        url = URL(protocol="memory", host="report", parameters={"file": str(tmp_path / "report.db")})
+        online = True
+
+        async def get_app_metadata(self, app, revision):
+            if not self.online:
+                raise ConnectionError("report offline")
+            return MetadataInfo.from_services(
+                app, [ServiceInfo(name="test.Greeter", path="test.Greeter", protocol="tri", port=50051)]
+            )
+
+    report = Report()
+    consumer = URL.parse("consumer://client/test.Greeter")
+
+    async def lookup(app, revision):
+        instance = InstanceMetadata.from_metadata(
+            "10.0.0.1", 50051, {"dubbo.metadata.revision": revision, "dubbo.metadata.storage-type": "remote"}
+        )
+        assert instance is not None
+        return await read_metadata(app, instance, report, consumer)
+
+    original = await lookup("app", "java-revision")
+    report.online = False
+    assert await lookup("app", "java-revision") == original
+    with pytest.raises(ConnectionError):
+        await lookup("app", "other")
+    with pytest.raises(ConnectionError):
+        await lookup("other", "java-revision")
+
+
 async def test_local_metadata_of_an_instance_that_serves_no_metadata_service_cannot_be_read() -> None:
     instance = InstanceMetadata.from_metadata("10.0.0.1", 50051, {"dubbo.metadata.revision": "r1"})
 

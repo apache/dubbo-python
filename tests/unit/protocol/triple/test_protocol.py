@@ -26,10 +26,11 @@ import dubbo
 from dubbo.constants import DEFAULT_JAVA_SERIALIZATION
 from dubbo.extension import extensions
 from dubbo.protocol.triple import TripleProtocol
+from dubbo.rpc.definition import Method, Service
 from dubbo.rpc.invocation import Invocation
 from dubbo.serialization import Serialization
 from dubbo.serialization.protobuf import ProtobufSerialization
-from dubbo.url import SSL_CONTEXT
+from dubbo.url import SSL_CONTEXT, URL
 
 pytestmark = pytest.mark.anyio
 
@@ -128,3 +129,14 @@ async def test_a_generic_call_without_its_plugin_tells_why_it_cannot_load(client
 
     assert result.error is not None
     assert "No module named 'dubbo_absent'" in str(result.error)
+
+
+@pytest.mark.parametrize("serialization", ["hessian2", "json"])
+async def test_a_reference_rejects_overloads_without_distinct_wire_signatures(serialization):
+    service = Service(
+        interface="Users",
+        methods=[Method(name="find", request=kind, response=str) for kind in (list[str], list[int])],
+    )
+    async with TripleProtocol() as protocol:
+        with pytest.raises(TypeError, match=r"find.*(java.util.List|Java)"):
+            await protocol.refer(URL.parse(f"tri://127.0.0.1:1/Users?serialization={serialization}"), service)

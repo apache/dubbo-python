@@ -66,6 +66,11 @@ def _returning(value: Any) -> Invoke:
     return invoke
 
 
+async def test_a_reply_for_another_revision_is_rejected():
+    with pytest.raises(ValueError, match="another revision"):
+        await read_metadata_info(_returning(JavaMetadataInfo(app="demo", revision="old")), "new")
+
+
 async def test_the_metadata_java_serves_reads_as_its_services() -> None:
     (value,) = _response_codec().decode((_DATA / "metadata_info_java.hessian").read_bytes())
 

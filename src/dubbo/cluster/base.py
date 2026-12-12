@@ -33,6 +33,7 @@ from dubbo.constants import (
 )
 from dubbo.exceptions import RpcError, Status
 from dubbo.extension import ExtensionError, extension_point, extensions
+from dubbo.protocol.media import IncompatibleMedia
 from dubbo.rpc.invocation import Invocation, Invoker, Result
 from dubbo.url import URL
 from dubbo.utils.converters import boolean
@@ -124,7 +125,10 @@ class BaseCluster(Cluster, ABC):
         return self.directory.available
 
     async def invoke(self, invocation: Invocation) -> Result:
-        invokers = self.directory.candidates(invocation)
+        try:
+            invokers = self.directory.candidates(invocation)
+        except IncompatibleMedia as error:
+            return Result(error=error)
         if not invokers:
             return Result(error=RpcError(Status.UNAVAILABLE, f"no provider of {invocation.interface} is available"))
 

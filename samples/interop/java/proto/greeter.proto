@@ -17,8 +17,9 @@
 
 syntax = "proto3";
 
-package org.apache.dubbo.samples;
+package greeting.v1;
 
+option java_package = "org.apache.dubbo.samples";
 option java_multiple_files = true;
 
 // Greets people, in Python and in Java.
@@ -27,6 +28,10 @@ service Greeter {
   rpc SayHello (HelloRequest) returns (HelloReply);
   // Three greetings, streamed one by one.
   rpc SayHelloStream (HelloRequest) returns (stream HelloReply);
+  // Collect names and return one greeting.
+  rpc GreetAll (stream HelloRequest) returns (HelloReply);
+  // One reply for each incoming name.
+  rpc Chat (stream HelloRequest) returns (stream HelloReply);
 }
 
 message HelloRequest {

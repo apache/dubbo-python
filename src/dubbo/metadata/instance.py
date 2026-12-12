@@ -35,7 +35,9 @@ from dubbo.constants import (
     VERSION_KEY,
     MetadataType,
 )
+from dubbo.exceptions import DubboError
 from dubbo.url import URL
+from dubbo.utils.cache import Snapshot
 from dubbo.utils.json import dump_json, load_json
 
 from .info import EMPTY_REVISION, MetadataInfo
@@ -192,7 +194,28 @@ async def read_metadata(
         OSError: The report or the instance cannot be reached.
     """
     if instance.storage is MetadataType.REMOTE:
-        return await report.get_app_metadata(app, instance.revision)
+        center = getattr(report, "url", None)
+        snapshot = Snapshot.for_center(center, "metadata", app, instance.revision) if center else None
+        if snapshot is None:
+            return await report.get_app_metadata(app, instance.revision)
+        try:
+            info = await report.get_app_metadata(app, instance.revision)
+        except (DubboError, OSError):
+            entry = await snapshot.read()
+            if entry is None:
+                raise
+            cached = MetadataInfo.from_json(entry[0])
+            if cached.app != app:
+                raise ValueError("cached metadata belongs to another application") from None
+            return cached
+        if info is None or info.app != app:
+            await snapshot.write(None)
+        else:
+            # Registered tokens and credentials must never be persisted in a discovery cache.
+            urls = instance.service_urls(info)
+            safe = all(str(url) == url.render_as_string(hide_secrets=False) for url in urls)
+            await snapshot.write(info.to_json() if safe else None)
+        return info
     if instance.metadata_service is None:
         raise ValueError("the instance serves no MetadataService")
 

@@ -19,6 +19,7 @@
 # and Java types where Python ones would differ.
 
 import dataclasses
+import enum
 import typing
 
 import dubbo
@@ -36,9 +37,42 @@ class User:
     email: str
 
 
+@hessian2.java_class("org.apache.dubbo.samples.UserService$Role")
+class Role(enum.Enum):
+    READER = "reader"
+    WRITER = "writer"
+
+
 @dubbo.service("org.apache.dubbo.samples.UserService")
 class UserService(typing.Protocol):
     # The Java name of the method; Java also tells methods of one name apart
     # by the types of their parameters, here a long.
     @dubbo.method("getUser")
     async def get_user(self, id: hessian2.Long) -> User: ...
+
+    @dubbo.method("pick")
+    async def pick_int(self, value: int) -> str: ...
+
+    @dubbo.method("pick")
+    async def pick_long(self, value: hessian2.Long) -> str: ...
+
+    @dubbo.method("pick")
+    async def pick_boxed(self, value: int | None) -> str: ...
+
+    @dubbo.method("pick")
+    async def repeat(self, name: str, count: int) -> str: ...
+
+    @dubbo.method("pick")
+    async def pick_user(self, user: User) -> str: ...
+
+    @dubbo.method("pick")
+    async def pick_map(self, fields: dict[str, str]) -> str: ...
+
+    @dubbo.method("pick")
+    async def pick_list(self, names: list[str]) -> str: ...
+
+    @dubbo.method("pick")
+    async def pick_array(self, names: tuple[str, ...]) -> str: ...
+
+    @dubbo.method("pick")
+    async def pick_role(self, role: Role) -> Role: ...

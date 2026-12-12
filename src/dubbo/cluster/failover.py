@@ -19,6 +19,7 @@ from collections.abc import Sequence
 
 from dubbo.constants import DEFAULT_RETRIES, RETRIES_KEY
 from dubbo.exceptions import RemoteError, RpcError, Status
+from dubbo.protocol.media import IncompatibleMedia
 from dubbo.rpc.definition import RpcType
 from dubbo.rpc.invocation import Invocation, Invoker, Result
 from dubbo.url import URL
@@ -57,7 +58,10 @@ class FailoverCluster(BaseCluster):
                 return result
 
             tried.append(invoker)
-            invokers = self.directory.candidates(invocation)
+            try:
+                invokers = self.directory.candidates(invocation)
+            except IncompatibleMedia as error:
+                return Result(error=error)
             if not invokers:
                 return result
 

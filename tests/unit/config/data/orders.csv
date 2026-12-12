@@ -1,0 +1,3 @@
+override,provider_app,service_version,service_timeout,method_timeout,consumer_app,call_version,call_timeout,discovered,direct,create_timeout,get_retries,create_retries
+250,2026.1,1.0,1500,800,2.0,1.0,600,250,250,600,1,0
+,2026.1,1.0,1500,800,2.0,1.0,600,800,600,600,1,0

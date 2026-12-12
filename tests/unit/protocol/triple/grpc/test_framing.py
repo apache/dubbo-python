@@ -132,3 +132,12 @@ async def test_a_read_cancelled_inside_a_message_goes_on_with_it_at_the_next_rea
     stream.arrived.set()
 
     assert (await reader.read(), await reader.read(), await reader.read()) == (b"first", b"second", None)
+
+
+def test_the_send_limit_checks_both_sides_of_compression():
+    compressor = Compressors(URL(protocol="tri")).get(b"gzip")
+    with pytest.raises(RpcError, match="message of 200 bytes"):
+        frame(b"a" * 200, compressor, max_size=100)
+    with pytest.raises(RpcError, match="compressed message"):
+        frame(b"a", compressor, max_size=1)
+    assert frame(b"a", max_size=1) == frame(b"a")

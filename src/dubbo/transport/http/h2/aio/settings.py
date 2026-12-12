@@ -29,11 +29,15 @@ from dubbo.constants import (
     DEFAULT_KEEP_ALIVE_TIMEOUT,
     DEFAULT_MAX_CONCURRENT_STREAMS,
     DEFAULT_MAX_HEADER_LIST_SIZE,
+    ENABLE_PUSH_KEY,
+    HEADER_TABLE_SIZE_KEY,
     INITIAL_WINDOW_SIZE_KEY,
     KEEP_ALIVE_INTERVAL_KEY,
     KEEP_ALIVE_TIMEOUT_KEY,
     MAX_CONCURRENT_STREAMS_KEY,
+    MAX_FRAME_SIZE_KEY,
     MAX_HEADER_LIST_SIZE_KEY,
+    WINDOW_UPDATE_RATIO_KEY,
 )
 from dubbo.url import URL
 from dubbo.utils.converters import boolean, positive_milliseconds
@@ -57,6 +61,8 @@ class H2ConnectionConfig:
         settings: The SETTINGS they start with.
         connection_window: Bytes of the connection receive window.
         stream_window: Bytes of the receive window each stream starts with.
+        window_update_ratio: Batch credit returns until this fraction of the
+            initial window has been consumed. None reports every read.
         window_fixed: Whether the stream window stays as set; otherwise it
             grows with the bandwidth-delay product.
         keep_alive_interval: Seconds between PINGs; ``None`` sends none.
@@ -70,6 +76,7 @@ class H2ConnectionConfig:
     connection_window: int
     stream_window: int
     window_fixed: bool
+    window_update_ratio: float | None
     keep_alive_interval: float | None
     keep_alive_timeout: float
     send_buffer_size: int
@@ -89,6 +96,9 @@ def h2_settings(url: URL, *, server: bool) -> H2ConnectionConfig:
     connection_window = url.get_parameter(
         CONNECTION_INITIAL_WINDOW_SIZE_KEY, int, DEFAULT_CONNECTION_INITIAL_WINDOW_SIZE
     )
+    ratio = url.get_parameter(WINDOW_UPDATE_RATIO_KEY, float, None)
+    if ratio is not None and not 0 < ratio <= 1:
+        raise ValueError(f"{WINDOW_UPDATE_RATIO_KEY} must be above zero and at most one")
     send_buffer_size = url.get_parameter(_STREAM_SEND_BUFFER_SIZE_KEY, int, _DEFAULT_STREAM_SEND_BUFFER_SIZE)
     if send_buffer_size <= 0:
         raise ValueError(f"URL parameter {_STREAM_SEND_BUFFER_SIZE_KEY!r} must be positive")
@@ -103,8 +113,18 @@ def h2_settings(url: URL, *, server: bool) -> H2ConnectionConfig:
         ngh2.Setting.INITIAL_WINDOW_SIZE: stream_window,
         ngh2.Setting.MAX_HEADER_LIST_SIZE: max_header_list,
     }
+    for key, setting in (
+        (MAX_FRAME_SIZE_KEY, ngh2.Setting.MAX_FRAME_SIZE),
+        (HEADER_TABLE_SIZE_KEY, ngh2.Setting.HEADER_TABLE_SIZE),
+    ):
+        if (value := url.get_parameter(key, int, None)) is not None:
+            if key == MAX_FRAME_SIZE_KEY and not 16384 <= value <= 16777215:
+                raise ValueError(f"{key} must be between 16384 and 16777215")
+            if key == HEADER_TABLE_SIZE_KEY and not 0 <= value <= 0xFFFFFFFF:
+                raise ValueError(f"{key} must be an unsigned 32-bit integer")
+            settings[setting] = value
     if not server:
-        settings[ngh2.Setting.ENABLE_PUSH] = 0
+        settings[ngh2.Setting.ENABLE_PUSH] = int(url.get_parameter(ENABLE_PUSH_KEY, boolean, False))
     elif url.get_parameter(_ENABLE_CONNECT_PROTOCOL_KEY, boolean, False):
         settings[ngh2.Setting.ENABLE_CONNECT_PROTOCOL] = 1
 
@@ -121,6 +141,7 @@ def h2_settings(url: URL, *, server: bool) -> H2ConnectionConfig:
         connection_window=connection_window,
         stream_window=stream_window,
         window_fixed=fixed_stream_window is not None,
+        window_update_ratio=ratio,
         keep_alive_interval=url.get_parameter(KEEP_ALIVE_INTERVAL_KEY, positive_milliseconds, None),
         keep_alive_timeout=url.get_parameter(KEEP_ALIVE_TIMEOUT_KEY, positive_milliseconds, DEFAULT_KEEP_ALIVE_TIMEOUT),
         send_buffer_size=send_buffer_size,

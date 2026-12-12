@@ -18,11 +18,21 @@
 """The asyncio listeners that servers accept connections on."""
 
 import asyncio
+import socket
 import ssl
 from collections.abc import Callable
 from typing import cast
 
-__all__ = ["abort_handshakes", "create_listener", "stop_listening"]
+__all__ = ["SharedPort", "abort_handshakes", "create_listener", "stop_listening"]
+
+
+class SharedPort:
+    """The address bound by the HTTP server and the Dubbo connections it can hand over."""
+
+    address: tuple[str, int] | None = None
+    dubbo: Callable[[], asyncio.BufferedProtocol] | None = None
+    dubbo_connections: int = 0
+
 
 _SEVERAL_PORTS = "the host has several addresses, which port 0 binds to different ports; use an IP address or a port"
 
@@ -33,6 +43,8 @@ async def create_listener(
     port: int,
     ssl_context: ssl.SSLContext | None,
     ssl_handshake_timeout: float,
+    *,
+    keep_alive: bool | None = None,
 ) -> tuple[asyncio.Server, tuple[str, int]]:
     """Return a listener on ``host`` and ``port`` that does not serve yet, which the caller closes, and the address it is bound to.
 
@@ -50,6 +62,16 @@ async def create_listener(
         start_serving=False,
     )
 
+    if keep_alive is not None:
+        # Accepted TCP sockets inherit this option. Set it before accepting,
+        # including on Python versions without create_server(keep_alive=...).
+        try:
+            for sock in listener.sockets:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, int(keep_alive))
+        except OSError:
+            listener.close()
+            await listener.wait_closed()
+            raise
     addresses = [listening.getsockname() for listening in listener.sockets]
     if len({address[1] for address in addresses}) > 1:
         listener.close()

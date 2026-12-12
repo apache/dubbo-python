@@ -16,5 +16,6 @@
 # under the License.
 
 from .base import Exporter, Protocol, get_protocol
+from .listener import Listener
 
-__all__ = ["Exporter", "Protocol", "get_protocol"]
+__all__ = ["Exporter", "Listener", "Protocol", "get_protocol"]

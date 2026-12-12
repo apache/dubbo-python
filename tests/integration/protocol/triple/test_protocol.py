@@ -96,6 +96,38 @@ class _Plain(typing.Protocol):
     async def say(self, text: str) -> str: ...
 
 
+@dubbo.service("api.Echo", java_interface="com.acme.Echo")
+class _AliasedEcho(typing.Protocol):
+    @dubbo.method("Say")
+    async def say(self, request: StringValue) -> StringValue: ...
+
+
+async def test_a_reference_calls_the_path_of_its_url_when_it_differs_from_the_contract(
+    protocol: TripleProtocol, export, impl
+) -> None:
+    exporter = await export(protocol, impl)
+    invoker = await protocol.refer(exporter.url, dubbo.get_definition(_AliasedEcho))
+    echo = proxy(_AliasedEcho, invoker.invoke)
+
+    async with aclosing(invoker):
+        assert await echo.say(StringValue(value="x")) == StringValue(value="x|-")
+
+
+async def test_a_java_alias_cannot_replace_an_existing_triple_route(
+    protocol: TripleProtocol, serve, impl, echo_impl_type
+) -> None:
+    url = URL.parse("tri://127.0.0.1:0/api.Echo?triple.rest.enabled=true")
+    exporter = await serve(protocol, url, impl, _AliasedEcho)
+
+    @dubbo.service("com.acme.Echo")
+    class Taken(typing.Protocol):
+        @dubbo.method("Say")
+        async def say(self, request: StringValue) -> StringValue: ...
+
+    with pytest.raises(ValueError, match=r"/com.acme.Echo/Say is already exported"):
+        await serve(protocol, exporter.url.replace(path="com.acme.Echo"), echo_impl_type(), Taken)
+
+
 async def test_export_rejects_a_taken_route(protocol: TripleProtocol, export, serve, echo_impl_type) -> None:
     exporter = await export(protocol, echo_impl_type())
     url = URL.parse(f"tri://127.0.0.1:{exporter.url.port}/test.Echo")

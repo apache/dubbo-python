@@ -20,6 +20,7 @@
 from .base import BaseCluster, Cluster, create_cluster
 from .directory import Directory, DynamicDirectory, Refer, StaticDirectory
 from .loadbalance import LoadBalance
+from .mergeable import Merger
 from .router import Router, RouterChain, create_routers
 
 __all__ = [
@@ -28,6 +29,7 @@ __all__ = [
     "Directory",
     "DynamicDirectory",
     "LoadBalance",
+    "Merger",
     "Refer",
     "Router",
     "RouterChain",

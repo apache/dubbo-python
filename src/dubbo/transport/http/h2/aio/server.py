@@ -18,6 +18,7 @@
 import logging
 import math
 
+from dubbo.constants import ACCEPTS_KEY
 from dubbo.transport.http.h2.base import H2ErrorCode, H2StreamHandler
 from dubbo.transport.http.h2.exceptions import H2ConnectionError, H2Error, H2StreamResetError, H2UsageError
 from dubbo.transport.http.streams import HandlerErrors, StreamConnections
@@ -55,6 +56,7 @@ class AioH2Connections(StreamConnections[AioH2Connection, AioH2ServerStream]):
 
     def __init__(self, url: URL, handler: H2StreamHandler, *, require_h2_alpn: bool) -> None:
         super().__init__(handler, _ERRORS, _logger)
+        self._accepts = url.get_parameter(ACCEPTS_KEY, int, 0)
         self._settings = h2_settings(url, server=True)
         self._require_h2_alpn = require_h2_alpn
         # The Alt-Svc field value of each final response that gives none.
@@ -75,7 +77,7 @@ class AioH2Connections(StreamConnections[AioH2Connection, AioH2ServerStream]):
 
     def _connection_connected(self, connection: AioH2Connection) -> None:
         """Own an established connection, or abort one that arrives while the server shuts down, as it carries nothing."""
-        if self.closing:
+        if self.closing or (self._accepts and len(self.connections) >= self._accepts):
             connection.start_close()
             connection.abort()
         else:

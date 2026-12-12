@@ -22,28 +22,43 @@ from dubbo.constants import (
     DEFAULT_SERIALIZATION,
     DEFAULT_TRIPLE_PORT,
     GROUP_KEY,
+    MAX_BODY_SIZE_KEY,
     MAX_RECEIVE_MESSAGE_SIZE_KEY,
+    MAX_RESPONSE_BODY_SIZE_KEY,
+    MAX_SEND_MESSAGE_SIZE_KEY,
     SERIALIZATION_KEY,
     SHUTWAIT_KEY,
     VERSION_KEY,
 )
+from dubbo.extension import ExtensionError
 from dubbo.protocol.base import Protocol
+from dubbo.protocol.java import select_serialization
 from dubbo.protocol.served import ClientPool, MessagesCache, ServedExporter, ServedService, Servers
-from dubbo.rpc.definition import Service
+from dubbo.rpc.definition import DispatchKey, Service
 from dubbo.rpc.invocation import Invoker
 from dubbo.serialization import Serialization, get_serialization
-from dubbo.url import SSL_CONTEXT, URL
+from dubbo.url import SSL_CONTEXT, TLS_KEY_PASSWORD, URL
 
 from .connection import TripleClient
+from .formats import provider_formats, with_default_serialization
 from .invoker import TripleInvoker
-from .messages import GrpcMessages, grpc_messages
+from .messages import GrpcMessages, service_messages
 from .server import TripleServer
 from .settings import transport_url
 
 __all__ = ["TripleProtocol"]
 
 # The settings of the calls and of the invokers making them rather than of their connection.
-_CALL_KEYS = frozenset({COMPRESSOR_KEY, MAX_RECEIVE_MESSAGE_SIZE_KEY, SHUTWAIT_KEY})
+_CALL_KEYS = frozenset(
+    {
+        COMPRESSOR_KEY,
+        MAX_RECEIVE_MESSAGE_SIZE_KEY,
+        MAX_BODY_SIZE_KEY,
+        MAX_RESPONSE_BODY_SIZE_KEY,
+        MAX_SEND_MESSAGE_SIZE_KEY,
+        SHUTWAIT_KEY,
+    }
+)
 
 
 class TripleProtocol(Protocol):
@@ -87,36 +102,43 @@ class TripleProtocol(Protocol):
         self._clients: ClientPool[TripleClient] = ClientPool()
         # The shared serialization of each name, and how the methods of each definition travel in it, which the
         # invokers of a service share: a codec keeps no state between messages.
-        self._codecs: MessagesCache[tuple[Serialization, Mapping[str, GrpcMessages]]] = MessagesCache()
+        self._codecs: MessagesCache[tuple[Serialization, Mapping[DispatchKey, GrpcMessages]]] = MessagesCache()
 
     async def export(self, url: URL, definition: Service, invoker: Invoker) -> ServedExporter:
-        url = _with_port(url)
-        serialization = get_serialization(url)
+        url = _with_port(select_serialization(url, definition, server=True))
+        url, formats = provider_formats(url, definition)
+        url = with_default_serialization(url, definition, server=True)
+        serialization = _serialization(url, definition)
         service = ServedService(
             interface=definition.interface,
+            path=url.path or definition.interface,
             group=url.parameters.get(GROUP_KEY, ""),
             version=url.parameters.get(VERSION_KEY, ""),
             invoker=invoker,
         )
 
         server = await self._servers.serve(
-            url, lambda: TripleServer(url), lambda server: server.add(service, definition, serialization)
+            url,
+            lambda: TripleServer(url),
+            lambda server: server.add(service, definition, serialization, formats=formats, url=url),
         )
         return ServedExporter(server=server, service=service, url=url.replace(port=server.address[1]))
 
     async def refer(self, url: URL, definition: Service) -> Invoker:
-        url = _with_port(url)
+        url = _with_port(select_serialization(url, definition, server=False))
+        url = with_default_serialization(url, definition, server=False)
         serialization, messages = self._get_codecs(url, definition)
         connection = _connection_url(url)
-        client = await self._clients.acquire(
-            (connection, connection.attributes.get(SSL_CONTEXT)),
+        connections = await self._clients.connections(
+            url,
+            (connection, connection.attributes.get(SSL_CONTEXT), connection.attributes.get(TLS_KEY_PASSWORD)),
             lambda: TripleClient(connection),
         )
 
         try:
-            return TripleInvoker(url, definition, client, serialization, messages, self._clients)
+            return TripleInvoker(url, definition, connections, serialization, messages, self._clients)
         except BaseException:
-            await self._clients.release(client)
+            await self._clients.release_connections(connections)
             raise
 
     def announce_shutdown(self) -> None:
@@ -128,7 +150,7 @@ class TripleProtocol(Protocol):
         finally:
             await self._clients.aclose()
 
-    def _get_codecs(self, url: URL, definition: Service) -> tuple[Serialization, Mapping[str, GrpcMessages]]:
+    def _get_codecs(self, url: URL, definition: Service) -> tuple[Serialization, Mapping[DispatchKey, GrpcMessages]]:
         """Return the serialization ``url`` names and how each method of ``definition`` travels in it.
 
         Those of a shared serialization are made once; the others for each call.
@@ -139,11 +161,19 @@ class TripleProtocol(Protocol):
         """
         key = (url.parameters.get(SERIALIZATION_KEY, DEFAULT_SERIALIZATION), definition)
 
-        def make() -> tuple[Serialization, Mapping[str, GrpcMessages]]:
-            serialization = get_serialization(url)
-            return serialization, {method.name: grpc_messages(serialization, method) for method in definition.methods}
+        def make() -> tuple[Serialization, Mapping[DispatchKey, GrpcMessages]]:
+            serialization = _serialization(url, definition)
+            return serialization, service_messages(serialization, definition)
 
         return self._codecs.get(key, make, lambda made: made[0].shared)
+
+
+def _serialization(url: URL, definition: Service) -> Serialization:
+    try:
+        return get_serialization(url)
+    except ExtensionError as error:
+        methods = ", ".join(method.name for method in definition.methods)
+        raise ExtensionError(f"{definition.interface} ({methods}): {error}") from error
 
 
 def _with_port(url: URL) -> URL:

@@ -60,7 +60,11 @@ def split_headers(headers: Headers) -> tuple[dict[bytes, bytes], MultiDict[str |
     for name, value in headers:
         # Fields of HTTP, gRPC and Triple, which the call itself uses.
         if name in _RESERVED or name.startswith(_RESERVED_PREFIXES):
-            fields[name] = value
+            if name == HttpHeader.CONTENT_TYPE and name in fields:
+                # Content-Type is a singleton. Never choose one of conflicting values.
+                fields[name] = b""
+            else:
+                fields[name] = value
             continue
 
         key = name.decode("latin-1")

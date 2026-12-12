@@ -243,8 +243,13 @@ def _contracts(
     path = (FileDescriptorProto.SERVICE_FIELD_NUMBER, index)
     interface = f"{file.package}.{service.name}" if file.package else service.name
     docstring = _docstring(comments.get(path), "    ")
-    caller = [f'@dubbo.service("{interface}")', f"class {_class_name(service.name)}(typing.Protocol):", *docstring]
-    servicer = [f'@dubbo.service("{interface}")', f"class {service.name}Servicer(abc.ABC):", *docstring]
+    decorator = f'@dubbo.service("{interface}")'
+    java_package = file.options.java_package
+    if java_package and java_package != file.package:
+        java_interface = f"{java_package}.{service.name}"
+        decorator = f'@dubbo.service("{interface}", java_interface={java_interface!r})'
+    caller = [decorator, f"class {_class_name(service.name)}(typing.Protocol):", *docstring]
+    servicer = [decorator, f"class {service.name}Servicer(abc.ABC):", *docstring]
     if not service.method and not docstring:
         caller.append("    ...")
         servicer.append("    ...")

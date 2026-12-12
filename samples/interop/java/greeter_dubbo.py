@@ -12,7 +12,7 @@ import greeter_pb2
 __all__ = ["Greeter", "GreeterServicer"]
 
 
-@dubbo.service("org.apache.dubbo.samples.Greeter")
+@dubbo.service("greeting.v1.Greeter", java_interface='org.apache.dubbo.samples.Greeter')
 class Greeter(typing.Protocol):
     """Greets people, in Python and in Java."""
 
@@ -24,8 +24,16 @@ class Greeter(typing.Protocol):
     def say_hello_stream(self, request: greeter_pb2.HelloRequest) -> dubbo.ServerStream[greeter_pb2.HelloReply]:
         """Three greetings, streamed one by one."""
 
+    @dubbo.method("GreetAll")
+    def greet_all(self) -> dubbo.ClientStream[greeter_pb2.HelloRequest, greeter_pb2.HelloReply]:
+        """Collect names and return one greeting."""
 
-@dubbo.service("org.apache.dubbo.samples.Greeter")
+    @dubbo.method("Chat")
+    def chat(self) -> dubbo.BidiStream[greeter_pb2.HelloRequest, greeter_pb2.HelloReply]:
+        """One reply for each incoming name."""
+
+
+@dubbo.service("greeting.v1.Greeter", java_interface='org.apache.dubbo.samples.Greeter')
 class GreeterServicer(abc.ABC):
     """Greets people, in Python and in Java."""
 
@@ -38,3 +46,13 @@ class GreeterServicer(abc.ABC):
     @abc.abstractmethod
     async def say_hello_stream(self, request: greeter_pb2.HelloRequest, stream: dubbo.SendStream[greeter_pb2.HelloReply]) -> None:
         """Three greetings, streamed one by one."""
+
+    @dubbo.method("GreetAll")
+    @abc.abstractmethod
+    async def greet_all(self, stream: dubbo.ReceiveStream[greeter_pb2.HelloRequest]) -> greeter_pb2.HelloReply:
+        """Collect names and return one greeting."""
+
+    @dubbo.method("Chat")
+    @abc.abstractmethod
+    async def chat(self, stream: dubbo.Stream[greeter_pb2.HelloReply, greeter_pb2.HelloRequest]) -> None:
+        """One reply for each incoming name."""

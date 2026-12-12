@@ -24,24 +24,29 @@ from dubbo.constants import (
     ACCESSLOG_KEY,
     ACTIVES_KEY,
     ATTEMPT_FILTER_KEY,
+    AUTH_KEY,
     DEPRECATED_KEY,
     EXECUTES_KEY,
     LEAST_ACTIVE_LOADBALANCE,
     LOADBALANCE_KEY,
     SERVICE_FILTER_KEY,
+    THREADS_KEY,
     TOKEN_KEY,
     TPS_KEY,
 )
 from dubbo.rpc.invocation import Invocation, Invoke, Invoker, Result
-from dubbo.url import URL
+from dubbo.url import METHOD_POLICIES, URL
 from dubbo.utils.converters import boolean, comma_separated, is_true
 
 from .accesslog import AccessLogFilter
 from .activecount import ActiveCountFilter
 from .actives import ActivesFilter
+from .auth import AuthenticationFilter, SigningFilter
 from .base import Filter, create_filters
+from .capacity import CapacityFilter
 from .deprecated import DeprecatedFilter
 from .executes import ExecutesFilter
+from .policy import PolicyFilter
 from .token import TokenFilter
 from .tps import TpsFilter
 
@@ -62,13 +67,24 @@ def create_service_filters(url: URL) -> list[Filter]:
     added = _added(
         (
             (ACCESSLOG_KEY, boolean, AccessLogFilter),
+            (AUTH_KEY, boolean, AuthenticationFilter),
             (TOKEN_KEY, str, TokenFilter),
             (TPS_KEY, int, TpsFilter),
+            (THREADS_KEY, int, CapacityFilter),
             (EXECUTES_KEY, int, ExecutesFilter),
         ),
         url,
     )
-    return added + create_filters(url.get_parameter(SERVICE_FILTER_KEY, comma_separated, ()), url)
+    if METHOD_POLICIES in url.attributes:
+        added.append(PolicyFilter(url))
+    names = url.get_parameter(SERVICE_FILTER_KEY, comma_separated, ())
+    if "default" in names or "-default" in names:
+        # A named filter can answer a call itself. Authentication and resource
+        # limits must still run before that, even with explicit ordering.
+        controls = [item for item in added if not isinstance(item, AccessLogFilter)]
+        optional = [item for item in added if isinstance(item, AccessLogFilter)]
+        return controls + create_filters(names, url, defaults=optional)
+    return create_filters(names, url, defaults=added)
 
 
 def create_attempt_filters(url: URL) -> list[Filter]:
@@ -82,6 +98,7 @@ def create_attempt_filters(url: URL) -> list[Filter]:
     """
     added = _added(
         (
+            (AUTH_KEY, boolean, SigningFilter),
             (DEPRECATED_KEY, is_true, DeprecatedFilter),
             (ACTIVES_KEY, int, ActivesFilter),
             (LOADBALANCE_KEY, lambda name: name == LEAST_ACTIVE_LOADBALANCE, ActiveCountFilter),
@@ -92,7 +109,12 @@ def create_attempt_filters(url: URL) -> list[Filter]:
     if any(isinstance(filter_, ActivesFilter) for filter_ in added):
         added = [filter_ for filter_ in added if not isinstance(filter_, ActiveCountFilter)]
 
-    return added + create_filters(url.get_parameter(ATTEMPT_FILTER_KEY, comma_separated, ()), url)
+    names = url.get_parameter(ATTEMPT_FILTER_KEY, comma_separated, ())
+    if "default" in names or "-default" in names:
+        controls = [item for item in added if not isinstance(item, DeprecatedFilter)]
+        optional = [item for item in added if isinstance(item, DeprecatedFilter)]
+        return controls + create_filters(names, url, defaults=optional)
+    return create_filters(names, url, defaults=added)
 
 
 def chain_filters(invoker: Invoker, filters: Sequence[Filter]) -> Invoker:

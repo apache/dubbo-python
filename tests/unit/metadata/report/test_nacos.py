@@ -130,6 +130,14 @@ async def test_metadata_is_stored_as_its_json_under_its_application_and_revision
         assert len(memory_nacos_config.writes) == 1
 
 
+@pytest.mark.parametrize("stored", ['{"app":"other","revision":"r1"}', '{"app":"demo","revision":"r2"}'])
+async def test_a_report_cannot_substitute_a_different_application_or_revision(memory_nacos_config, stored):
+    memory_nacos_config.put("demo", "r1", stored)
+    async with ApplicationScope() as scope, _report(scope) as report:
+        with pytest.raises(ValueError, match="another application or revision"):
+            await report.get_app_metadata("demo", "r1")
+
+
 @pytest.mark.parametrize("stored", ["not json", "[]", '{"services": {}}'], ids=["not-json", "not-an-object", "no-app"])
 async def test_metadata_that_cannot_be_read_fails_as_a_value_error(memory_nacos_config, stored) -> None:
     memory_nacos_config.put("demo", "r1", stored)

@@ -22,13 +22,25 @@ import re
 from collections.abc import Collection, Iterable, Mapping
 from http import HTTPStatus
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote
 
+import anyio
 from multidict import MultiDict
 
+from dubbo.constants import (
+    REST_CASE_SENSITIVE_MATCH_KEY,
+    REST_DISALLOWED_CONTENT_TYPES_KEY,
+    REST_FORMAT_PARAMETER_NAME_KEY,
+    REST_KEY,
+    REST_SUFFIX_PATTERN_MATCH_KEY,
+    REST_TRAILING_SLASH_MATCH_KEY,
+)
 from dubbo.exceptions import HTTPError, RpcError, Status
+from dubbo.protocol.media import HTTP_JSON, accepts, is_http, parse_media
 from dubbo.transport.http.h1 import H1Error, H1ServerExchange
 from dubbo.transport.http.headers import BODILESS_STATUSES, HttpHeader, media_type
+from dubbo.url import URL
+from dubbo.utils.converters import boolean, comma_separated
 from dubbo.utils.json import dump_json
 
 from ..attachments import attachment_headers, split_headers
@@ -91,6 +103,7 @@ class _Exchange:
     attachments: MultiDict[str | bytes]
     peer: str | None
     responded = False
+    response_type = _JSON
 
     async def read(self, nbytes: int) -> bytes:
         """Return the request body, or its first ``nbytes`` bytes when it is longer."""
@@ -143,7 +156,7 @@ class _Stream(_Exchange):
 
 
 class RestHandler:
-    """Serves the unary methods of a server over plain HTTP, any version, with JSON.
+    """Serve ordinary JSON routes and explicit unary Triple media over plain HTTP.
 
     A request reaches the method on its route, or a method without one on
     ``/{interface}/{method}`` with ``GET`` or ``POST`` while
@@ -188,12 +201,21 @@ class RestHandler:
         *,
         default_mapping: bool = True,
         cors: Cors | None = None,
-        openapi: OpenAPI | None = None,
+        url: URL,
     ) -> None:
         self._settings = settings
         self._default_mapping = default_mapping
         self._cors = cors
-        self._openapi = openapi
+        self._documents = OpenAPI.documents(url)
+        prefix = f"{REST_KEY}."
+        self._routing = {
+            "case_sensitive": url.get_parameter(prefix + REST_CASE_SENSITIVE_MATCH_KEY, boolean, True),
+            "trailing_slash": url.get_parameter(prefix + REST_TRAILING_SLASH_MATCH_KEY, boolean, True),
+            "suffix": url.get_parameter(prefix + REST_SUFFIX_PATTERN_MATCH_KEY, boolean, False),
+        }
+        self._format = url.parameters.get(prefix + REST_FORMAT_PARAMETER_NAME_KEY)
+        blocked = url.get_parameter(prefix + REST_DISALLOWED_CONTENT_TYPES_KEY, comma_separated, ())
+        self._blocked = {value.lower().encode("ascii") for value in blocked}
         self._router = RestRouter(())
         self._retired = RestRouter(())
 
@@ -206,11 +228,11 @@ class RestHandler:
             ValueError: Two methods take the same HTTP method on paths of the
                 same shape, for the same group and version.
         """
-        router = RestRouter(self._endpoints(served))
-        self._retired = RestRouter(self._endpoints(retired), unique=False)
+        router = RestRouter(self._endpoints(served), **self._routing)
+        self._retired = RestRouter(self._endpoints(retired), unique=False, **self._routing)
         self._router = router
-        if self._openapi is not None:
-            self._openapi.update(served, default_mapping=self._default_mapping)
+        for document in self._documents:
+            document.update(served, default_mapping=self._default_mapping)
 
     async def serve_exchange(self, exchange: H1ServerExchange) -> None:
         """Serve the HTTP/1.1 request of ``exchange``."""
@@ -243,15 +265,18 @@ class RestHandler:
     async def _serve(self, exchange: _Exchange) -> None:
         head = exchange.method == b"HEAD"
         # The OpenAPI document and its viewers are answered as they are, before any route.
-        answer = None if self._openapi is None else self._openapi.respond(exchange.method, exchange.target)
-        if answer is not None:
+        for document in self._documents:
+            answer = document.respond(exchange.method, exchange.target)
+            if answer is None:
+                continue
             status, headers, body = answer
+            status, headers, body = self._bounded(status, headers, body)
             headers = (*headers, (HttpHeader.CONTENT_LENGTH, b"%d" % len(body)))
             await exchange.respond(status, headers, None if head or not body else body)
             return
         origin = _field(exchange.headers, ORIGIN)
         preflight = exchange.method == b"OPTIONS" and origin is not None and _field(exchange.headers, REQUEST_METHOD)
-        # Every outcome becomes a status, response headers and a JSON body.
+        # A response uses the selected codec on success and JSON for errors.
         try:
             try:
                 status, headers, body = self._preflight(exchange) if preflight else await self._call(exchange)
@@ -267,6 +292,7 @@ class RestHandler:
                 raise
             status, headers, body = HTTPStatus.INTERNAL_SERVER_ERROR, (), _detail("Internal Server Error")
 
+        status, headers, body = self._bounded(status, headers, body)
         # Every response to a cross-origin call, an error too, carries CORS fields, so the page can read it.
         if self._cors is not None and not preflight:
             headers = (*headers, *self._cors.response_headers(origin))
@@ -274,8 +300,18 @@ class RestHandler:
             await exchange.respond(status, headers, None)
             return
         # A response to HEAD has the headers of the response to GET, without its body.
-        headers = (_JSON, (HttpHeader.CONTENT_LENGTH, b"%d" % len(body)), *headers)
+        headers = (
+            exchange.response_type if status < 400 else _JSON,
+            (HttpHeader.CONTENT_LENGTH, b"%d" % len(body)),
+            *headers,
+        )
         await exchange.respond(status, headers, None if head else body)
+
+    def _bounded(self, status: int, headers: Headers, body: bytes) -> tuple[int, Headers, bytes]:
+        limit = self._settings.max_response_body_size
+        if limit is not None and len(body) > limit:
+            return status if status >= 400 else HTTPStatus.INTERNAL_SERVER_ERROR, (), b""
+        return status, headers, body
 
     async def _call(self, exchange: _Exchange) -> tuple[int, Headers, bytes]:
         """Return the status, headers and body of the response to a call; raise `HTTPError` when the method cannot be called."""
@@ -286,10 +322,24 @@ class RestHandler:
         # 1. Find the method on the path of the target.
         query, endpoint, variables = self._find(exchange, exchange.method.decode("latin-1"))
 
+        if self._format:
+            for key, value in parse_qsl(query.decode("utf-8", "replace")):
+                if key == self._format and value.lower() not in ("json", "application/json"):
+                    raise HTTPError(HTTPStatus.NOT_ACCEPTABLE, "only JSON responses are available")
+
         # 2. Check the body against the method before reading it.
         served: ServedMethod
         rest: ServedRoute
         served, rest = endpoint.target
+        if served.formats is not None:
+            raw = fields.get(HttpHeader.CONTENT_TYPE, b"").decode("latin1")
+            media = parse_media(raw) if raw else None
+            if rest.default:
+                if media is None or not is_http(media) or media not in served.formats:
+                    raise HTTPError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "unsupported Triple content type")
+                return await self._explicit(exchange, served, media)
+            if HTTP_JSON not in served.formats:
+                raise HTTPError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "JSON is disabled for this method")
         messages = rest.messages
         if messages is None:
             raise HTTPError(HTTPStatus.NOT_IMPLEMENTED, f"cannot be called over plain HTTP: {rest.unbound}")
@@ -318,6 +368,34 @@ class RestHandler:
                     "The value %s.%s returned cannot be written as JSON", served.service.interface, served.method.name
                 )
                 return HTTPStatus.INTERNAL_SERVER_ERROR, headers, _detail("Internal Server Error")
+
+    async def _explicit(self, exchange: _Exchange, served: ServedMethod, media: str) -> tuple[int, Headers, bytes]:
+        """Read one unframed RPC message and answer in the requested media type."""
+        assert served.formats is not None
+        codec = served.formats[media]
+        accept = ",".join(value.decode("latin1") for name, value in exchange.headers if name == b"accept")
+        if accept and not accepts(accept, media):
+            raise HTTPError(HTTPStatus.NOT_ACCEPTABLE, "the requested response type is excluded")
+        if any(value.lower() != b"identity" for name, value in exchange.headers if name == b"content-encoding"):
+            raise HTTPError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "unsupported content encoding")
+        exchange.attachments.popall("accept", None)
+        timeout = exchange.fields.get(TripleHeader.SERVICE_TIMEOUT)
+        if timeout is not None and (not timeout.isdigit() or len(timeout) > 19 or int(timeout) == 0):
+            raise HTTPError(HTTPStatus.BAD_REQUEST, "invalid tri-service-timeout")
+        with served.service.running(), anyio.move_on_after(int(timeout) / 1000 if timeout else None) as scope:
+            data = await self._read(exchange)
+            try:
+                arguments = codec.request.decode(data)
+            except (TypeError, ValueError):
+                raise HTTPError(HTTPStatus.BAD_REQUEST, "invalid Triple request body") from None
+            result = await invoke(served, arguments, exchange.attachments, exchange.peer)
+            headers = tuple(attachment_headers(result.attachments)) if result.attachments else ()
+            if result.error is not None:
+                return _failure(result.error, headers)
+            exchange.response_type = (HttpHeader.CONTENT_TYPE, media.encode("ascii"))
+            return HTTPStatus.OK, headers, codec.response.encode((result.value,))
+        assert scope.cancelled_caught
+        raise HTTPError(HTTPStatus.GATEWAY_TIMEOUT, "Triple request timed out")
 
     def _preflight(self, exchange: _Exchange) -> tuple[int, Headers, bytes]:
         """Return the 204 response to a CORS preflight request for a method on its path; raise 403 to refuse it."""
@@ -375,11 +453,13 @@ class RestHandler:
 
     def _check_body(self, messages: RouteMessages, fields: Mapping[bytes, bytes]) -> None:
         """Refuse a body of the wrong media type, or one its declared length shows too large, before reading it."""
-        max_size = self._settings.max_message_size
+        max_size = self._settings.max_body_size
         length = fields.get(HttpHeader.CONTENT_LENGTH)
         # A content-length that is no number is skipped here; reading the body checks the size.
         if length is not None and length.isdigit() and int(length) > max_size:
             raise HTTPError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"the body is larger than {max_size} bytes")
+        if self._blocked and media_type(fields.get(HttpHeader.CONTENT_TYPE)) in self._blocked:
+            raise HTTPError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "the request media type is disabled")
         # A method that takes no body, or an empty body, accepts any media type.
         if messages.body is BodyKind.NONE or length == b"0":
             return
@@ -391,7 +471,7 @@ class RestHandler:
             raise HTTPError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "the body must be JSON")
 
     async def _read(self, exchange: _Exchange) -> bytes:
-        max_size = self._settings.max_message_size
+        max_size = self._settings.max_body_size
         # One byte more than the limit tells a body over it, as one without content-length can be.
         body = await exchange.read(max_size + 1)
         if len(body) > max_size:

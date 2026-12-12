@@ -51,6 +51,10 @@ def operation(
     schemas: Schemas,
     taken: set[str],
     validation_errors: list[dict[str, Any]],
+    *,
+    qualified: bool,
+    consumes: tuple[str, ...],
+    status_codes: tuple[str, ...],
 ) -> dict[str, Any]:
     """Return the operation object of ``rest`` with ``http_method``, its schemas asked of ``schemas``.
 
@@ -66,7 +70,8 @@ def operation(
         result["summary"] = summary
     if description := route.description if route.description is not None else description.strip():
         result["description"] = description
-    result["operationId"] = _operation_id(route.operation_id or f"{interface}.{method.name}", http_method, taken)
+    default_id = f"{interface}.{method.name}" if qualified else method.name
+    result["operationId"] = _operation_id(route.operation_id or default_id, http_method, taken)
 
     messages = rest.messages
     if isinstance(messages, TranscodedMessages):
@@ -77,6 +82,8 @@ def operation(
     if parameters:
         result["parameters"] = parameters
     if body is not None:
+        if "application/json" in body["content"]:
+            body["content"] = dict.fromkeys(consumes, body["content"]["application/json"])
         result["requestBody"] = body
 
     status = route.status_code
@@ -84,6 +91,10 @@ def operation(
     if status not in BODILESS_STATUSES and method.response is not None:
         response["content"] = {"application/json": {"schema": _response_schema(method.response, rest, schemas)}}
     responses = {str(status): response}
+    if not route.responses:
+        for code in status_codes:
+            if code != "422" or not (parameters or body):
+                responses.setdefault(code, {"description": _phrase(int(code))})
     for code, declared in (route.responses or {}).items():
         responses[code] = _declared_response(code, declared, schemas)
     if (parameters or body is not None) and not _CLIENT_ERRORS & responses.keys():

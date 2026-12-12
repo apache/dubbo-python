@@ -28,6 +28,7 @@ from dubbo.config import (
     ProtocolConfig,
     ProviderConfig,
     RegistryConfig,
+    RegistryMode,
     ServiceConfig,
     TLSConfig,
     TripleConfig,
@@ -74,11 +75,62 @@ def test_rejected_address_does_not_echo_its_password(model):
     assert "hunter2" not in str(caught.value)
 
 
+@pytest.mark.parametrize("model", [RegistryConfig, MetadataReportConfig, ConfigCenterConfig])
+def test_center_connections_accept_separate_fields_without_exposing_credentials(model):
+    options = model(
+        address="zk1,zk2:2181", protocol="zookeeper", port=2181, username="u", password="p@ss", client="kazoo"
+    )
+    url = options.to_url()
+    assert (url.host, url.port, url.username, url.password) == ("zk1", 2181, "u", "p@ss")
+    assert url.parameters["backup"] == "zk2:2181"
+    assert url.parameters["client"] == "kazoo"
+    assert "p@ss" not in repr(options) + str(url)
+    assert "private" not in repr(model(address="zookeeper://u:private@zk"))
+    with pytest.raises(ValueError, match="address and port disagree"):
+        model(address="zookeeper://zk:2181", port=2182)
+    with pytest.raises(ValueError, match="password disagree") as exc:
+        model(address="zookeeper://u:private@zk", password="other")
+    assert "private" not in str(exc.value)
+    if isinstance(options, RegistryConfig):
+        center = ConfigCenterConfig.from_registry(options).to_url()
+        assert center.username == url.username
+        assert center.password == url.password
+        assert center.parameters["client"] == "kazoo"
+
+
 def test_registry_url_moves_further_hosts_to_backup_and_adds_parameters():
     url = RegistryConfig(address="zookeeper://zk1:2181,zk2:2181/dubbo", parameters={"session": "60000"}).to_url()
 
     assert (url.protocol, url.host, url.port, url.path) == ("zookeeper", "zk1", 2181, "dubbo")
     assert url.parameters == {"backup": "zk2:2181", "session": "60000"}
+
+
+def test_registry_options_are_encoded_for_the_selected_backend_and_derived_center():
+    registry = RegistryConfig(
+        address="zookeeper://zk?timeout=250",
+        mode=RegistryMode.INTERFACE,
+        timeout=0.25,
+        session=6,
+        accepts=("tri", "-dubbo"),
+        simplified=True,
+        extra_keys=("owner", "region"),
+    )
+
+    assert registry.to_url().parameters == {
+        "timeout": "250",
+        "session": "6000",
+        "register-mode": "interface",
+        "accepts": "tri,-dubbo",
+        "simplified": "true",
+        "extra-keys": "owner,region",
+    }
+    center = ConfigCenterConfig.from_registry(registry)
+    assert center.to_url().parameters == {"timeout": "250", "session": "6000"}
+
+    with pytest.raises(ValueError, match="timeout"):
+        attrs.evolve(registry, timeout=5)
+    with pytest.raises(ValueError, match="accepts"):
+        attrs.evolve(registry, accepts=())
 
 
 def test_config_center_url_adds_fields_with_defaults_and_parameters():

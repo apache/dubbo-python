@@ -78,6 +78,19 @@ class Filter(typing.Protocol):
         ...
 
 
-def create_filters(names: Sequence[str], url: URL) -> list[Filter]:
-    """Return the filters ``names`` names, in order, each created with ``url``."""
-    return [extensions.get(Filter, name)(url) for name in names]
+def create_filters(names: Sequence[str], url: URL, *, defaults: Sequence[Filter] = ()) -> list[Filter]:
+    """Insert activated filters at ``default`` or first, skipping excluded extension names.
+
+    ``-name`` removes a named extension even when inherited. Authentication
+    and configured limits remain in force independently of named filters.
+    """
+    excluded = {name[1:] for name in names if name.startswith("-")}
+    ordered = dict.fromkeys(names if "default" in names else ("default", *names))
+    filters = []
+    for name in ordered:
+        if name == "default":
+            if name not in excluded:
+                filters.extend(defaults)
+        elif not name.startswith("-") and name not in excluded:
+            filters.append(extensions.get(Filter, name)(url))
+    return filters

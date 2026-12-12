@@ -138,6 +138,17 @@ def memory_client(ensemble: Ensemble) -> Callable[[URL], ZookeeperClient]:
                     del self._keepers[path]
                     ensemble.remove(path)
 
+        @asynccontextmanager
+        async def keep_persistent(self, path: str, data: bytes = b"") -> AsyncIterator[None]:
+            keeper = self._keepers[path] = object()
+            ensemble.put(path, data)
+            try:
+                yield
+            finally:
+                if self._keepers.get(path) is keeper:
+                    del self._keepers[path]
+                    ensemble.remove(path)
+
         async def update(self, path: str, change: Callable[[bytes | None], bytes]) -> None:
             current = ensemble.nodes.get(path)
             changed = change(current)
@@ -190,6 +201,7 @@ class ConfigStore:
     entries: dict[tuple[str, str], str] = attrs.field(factory=dict)
     centers: list["MemoryConfigCenter"] = attrs.field(factory=list)
     reads: list[tuple[str, str]] = attrs.field(factory=list)
+    errors: dict[tuple[str, str], Exception] = attrs.field(factory=dict)
     error: Exception | None = None
     _latest: dict[tuple[str, str], Latest[str | None]] = attrs.field(factory=dict)
 
@@ -231,6 +243,8 @@ class MemoryConfigCenter(ConfigCenter):
         if self.store.error is not None:
             raise self.store.error
         self.store.reads.append((group, key))
+        if (group, key) in self.store.errors:
+            raise self.store.errors[group, key]
         return self.store.entries.get((group, key))
 
     @asynccontextmanager
@@ -475,7 +489,10 @@ async def _bound_runtime(anyio_backend: object, request: pytest.FixtureRequest) 
     lives, and a channel lives in a reference cycle until a collection. A queue that outlives the event loop of a
     test delivers to it the events of its calls once it is closed, in the event loop of a later test.
     """
-    if any(request.node.get_closest_marker(marker) for marker in _AGAINST_SERVERS):
+    # Synchronous samples bound their own subprocess waits. Their event loop is idle during the test, so a
+    # watchdog that fires there would cancel the fixture teardown when the loop next runs.
+    sync_sample = request.node.get_closest_marker("samples") and not request.node.get_closest_marker("anyio")
+    if sync_sample or any(request.node.get_closest_marker(marker) for marker in _AGAINST_SERVERS):
         yield
     else:
         with anyio.fail_after(10) as scope:

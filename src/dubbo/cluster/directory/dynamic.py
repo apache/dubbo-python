@@ -18,13 +18,15 @@
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
-from typing import Self
+from functools import partial
+from typing import Self, cast
 
 import anyio
 from anyio.abc import TaskGroup
 
 from dubbo.constants import GROUP_KEY, VERSION_KEY
 from dubbo.extension import ExtensionError
+from dubbo.protocol.media import is_capability
 from dubbo.rpc.invocation import Invocation, Invoker
 from dubbo.url import PROVIDER_URL, URL
 from dubbo.utils import create_background_task_group, follow, release_shield
@@ -50,8 +52,9 @@ class DynamicDirectory(Directory):
     Providers are told apart by protocol, host, port, path, group and version;
     the first URL of each is called, and a provider whose URL, and the URL it
     published, ``PROVIDER_URL``, do not change keeps its invoker, as does one
-    whose changed URL cannot be referred. Entering
-    ``async with`` waits for the first URLs, and fails if they cannot be had.
+    whose changed URL cannot be referred unless its media capabilities have changed. Entering
+    ``async with`` waits for the first URLs, and fails if they cannot be had
+    unless ``retry_first`` accepts the failure.
     A subscription that fails or ends after them breaks its contract; that is
     logged, the invokers are kept, and it is subscribed again after a delay.
 
@@ -66,9 +69,12 @@ class DynamicDirectory(Directory):
         refer: Refer,
         name: str,
         routers: Sequence[Router] = (),
+        *,
+        retry_first: bool | Callable[[Exception], bool] = False,
     ) -> None:
         """``name`` tells, in logs, whose providers these are."""
         self._subscribe = subscribe
+        self._retry_first = retry_first
         self._refer = refer
         self._name = name
         self._chain = RouterChain(routers)
@@ -76,6 +82,7 @@ class DynamicDirectory(Directory):
         # The URL each invoker was referred with, which a protocol may have filled in for the invoker's own.
         self._referred: dict[_Identity, URL] = {}
         self._choices: tuple[Invoker, ...] = ()
+        self._rejection: str | None = None
         # Whether the first URLs have come, after which a change to or from no provider is news.
         self._updated = False
         self._stack = AsyncExitStack()
@@ -85,6 +92,11 @@ class DynamicDirectory(Directory):
     @property
     def available(self) -> bool:
         return any(invoker.available for invoker in self._choices)
+
+    @property
+    def rejection(self) -> str | None:
+        """One configuration error from the current snapshot if no provider could be referred."""
+        return self._rejection
 
     def candidates(self, invocation: Invocation) -> Sequence[Invoker]:
         return self._chain.route(self._choices, invocation)
@@ -98,7 +110,12 @@ class DynamicDirectory(Directory):
             stack.push_async_callback(self._close_invokers)
             task_group = self._task_group = await stack.enter_async_context(create_background_task_group())
             stack.callback(task_group.cancel_scope.cancel)
-            await task_group.start(follow, self._subscribe, self._update, f"the providers of {self._name}")
+            await task_group.start(
+                partial(follow, retry_first=self._retry_first),
+                self._subscribe,
+                self._update,
+                f"the providers of {self._name}",
+            )
             self._stack = stack.pop_all()
 
         return self
@@ -112,26 +129,34 @@ class DynamicDirectory(Directory):
         invokers: dict[_Identity, Invoker] = {}
         referred_with: dict[_Identity, URL] = {}
         referred: list[Invoker] = []
+        rejection = None
         try:
             for identity, url in wanted.items():
                 invoker = self._invokers.get(identity)
                 if invoker is None or _changed(self._referred[identity], url):
                     try:
                         referred_invoker = await self._refer(url)
-                    except (ExtensionError, OSError, TypeError, ValueError):
-                        # A new provider is left out.
-                        if invoker is None:
+                    except (ExtensionError, OSError, TypeError, ValueError) as error:
+                        # A failed update must not restore a capability the provider withdrew.
+                        if invoker is None or _media(self._referred[identity]) != _media(url):
+                            if rejection is None and isinstance(error, (ExtensionError, TypeError)):
+                                rejection = f"{url.protocol}: {error}"
                             _logger.warning(
-                                "Cannot call the provider %s of %s; leaving it out", url, self._name, exc_info=True
+                                "Cannot call %s://%s for %s (%s), leaving it out",
+                                url.protocol,
+                                url.address,
+                                self._name,
+                                type(error).__name__,
                             )
                             continue
 
                         # A known provider keeps its invoker and the URL it was referred with.
                         _logger.warning(
-                            "Cannot apply the change %s to a provider of %s; the one before stays",
-                            url,
+                            "Cannot update %s://%s for %s (%s), keeping the previous provider",
+                            url.protocol,
+                            url.address,
                             self._name,
-                            exc_info=True,
+                            type(error).__name__,
                         )
                         url = self._referred[identity]
                     else:
@@ -151,6 +176,7 @@ class DynamicDirectory(Directory):
         self._log_change(set(self._invokers), set(invokers))
         self._invokers, self._referred = invokers, referred_with
         self._choices = tuple(invokers.values())
+        self._rejection = None if invokers else rejection
         # The invoker of a gone provider finishes its running calls without holding up the update.
         for invoker in gone:
             self._task_group.start_soon(invoker.aclose)
@@ -180,6 +206,11 @@ class DynamicDirectory(Directory):
 def _identity(url: URL) -> _Identity:
     parameters = url.parameters
     return url.protocol, url.host, url.port, url.path, parameters.get(GROUP_KEY, ""), parameters.get(VERSION_KEY, "")
+
+
+def _media(url: URL) -> dict[str, str]:
+    provider = cast(URL, url.attributes.get(PROVIDER_URL, url))
+    return {k: v for k, v in provider.parameters.items() if is_capability(k)}
 
 
 def _changed(current: URL, url: URL) -> bool:
