@@ -19,6 +19,7 @@
 
 import asyncio
 import gc
+import inspect
 import ipaddress
 import math
 import selectors
@@ -489,10 +490,11 @@ async def _bound_runtime(anyio_backend: object, request: pytest.FixtureRequest) 
     lives, and a channel lives in a reference cycle until a collection. A queue that outlives the event loop of a
     test delivers to it the events of its calls once it is closed, in the event loop of a later test.
     """
-    # Synchronous samples bound their own subprocess waits. Their event loop is idle during the test, so a
-    # watchdog that fires there would cancel the fixture teardown when the loop next runs.
-    sync_sample = request.node.get_closest_marker("samples") and not request.node.get_closest_marker("anyio")
-    if sync_sample or any(request.node.get_closest_marker(marker) for marker in _AGAINST_SERVERS):
+    # Synchronous tests such as imports and samples bound their own subprocess waits. Their event loop is idle
+    # during the test, so a watchdog that fires there would cancel fixture teardown when the loop next runs.
+    if not inspect.iscoroutinefunction(request.function) or any(
+        request.node.get_closest_marker(marker) for marker in _AGAINST_SERVERS
+    ):
         yield
     else:
         with anyio.fail_after(10) as scope:
