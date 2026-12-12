@@ -23,7 +23,6 @@ from contextlib import asynccontextmanager
 import anyio
 import pytest
 from google.protobuf.wrappers_pb2 import StringValue
-from v2.nacos import ConfigParam
 
 import dubbo
 from dubbo import Dubbo
@@ -90,11 +89,11 @@ class RemoteGreeterImpl(RemoteGreeter):
         return StringValue(value=f"hello {request.value}")
 
 
-async def test_a_consumer_calls_a_provider_whose_metadata_and_mapping_are_in_nacos(nacos):
+async def test_a_consumer_calls_a_provider_whose_metadata_and_mapping_are_in_nacos(nacos_url, write_nacos_config):
     group = f"test-{uuid.uuid4().hex}"
     namespace = f"test-{uuid.uuid4().hex}"
     app_name = f"greeter-{group}"
-    registry = RegistryConfig(address=f"nacos://{nacos}", group=group, namespace=namespace, mode=RegistryMode.INSTANCE)
+    registry = RegistryConfig(address=nacos_url, group=group, namespace=namespace, mode=RegistryMode.INSTANCE)
     app = Dubbo(
         application=ApplicationConfig(name=app_name, metadata_type=MetadataType.REMOTE),
         registries={"nacos": registry},
@@ -109,7 +108,7 @@ async def test_a_consumer_calls_a_provider_whose_metadata_and_mapping_are_in_nac
     greeter = caller.refer(RemoteGreeter)
 
     async with ApplicationScope() as scope:
-        url = URL.parse(f"nacos://{nacos}?namespace={namespace}&group={group}").replace(
+        url = URL.parse(f"{nacos_url}&namespace={namespace}&group={group}").replace(
             attributes={APPLICATION_SCOPE: scope}
         )
         config = await get_nacos_config_client(url)
@@ -138,7 +137,7 @@ async def test_a_consumer_calls_a_provider_whose_metadata_and_mapping_are_in_nac
         )
         assert info.revision == revision
         for data_id, config_group in ((_REMOTE_INTERFACE, "mapping"), (app_name, revision)):
-            await config._connected().remove_config(ConfigParam(data_id=data_id, group=config_group))
+            await write_nacos_config(config, data_id, config_group, None)
 
 
 _RULE_KEY = "greeter-app.configurators"
@@ -149,7 +148,7 @@ def _rule(weight: int) -> str:
 
 
 @pytest.fixture
-async def rules(nacos):
+async def rules(nacos, write_nacos_config):
     """The group and Nacos namespace of a provider, whose override rules are the configurations of the namespace.
 
     Yields the name of both, a function that watches the weights that the instances of the provider register, and a
@@ -160,7 +159,6 @@ async def rules(nacos):
         url = URL.parse(f"nacos://{nacos}?namespace={name}&group={name}").replace(attributes={APPLICATION_SCOPE: scope})
         config = await get_nacos_config_client(url)
         naming = await get_nacos_naming_client(url)
-        service = config._connected()
 
         async def weight(mode: RegistryMode, instance: NacosInstance) -> str | None:
             # An instance of an application has the weight in the remote metadata of its revision.
@@ -187,10 +185,7 @@ async def rules(nacos):
                 yield weights()
 
         async def publish(weight: int | None) -> None:
-            if weight is None:
-                await service.remove_config(ConfigParam(data_id=_RULE_KEY, group="dubbo"))
-            else:
-                await service.publish_config(ConfigParam(data_id=_RULE_KEY, group="dubbo", content=_rule(weight)))
+            await write_nacos_config(config, _RULE_KEY, "dubbo", None if weight is None else _rule(weight))
 
         yield name, watch, publish
 

@@ -163,6 +163,20 @@ def test_the_config_center_of_a_registry_is_in_its_group_and_its_namespace_else_
     assert (center.namespace, center.group, center.parameters) == (namespace, group, {})
 
 
+@pytest.mark.parametrize(
+    "registry",
+    [
+        {"address": "nacos://n:8848?client=asyncnacos"},
+        {"address": "nacos://n:8848", "parameters": {"client": "asyncnacos"}},
+    ],
+    ids=["query", "parameters"],
+)
+def test_the_config_center_of_a_registry_connects_with_the_client_of_the_registry(registry):
+    center = ConfigCenterConfig.from_registry(RegistryConfig(**registry))
+
+    assert center.to_url().parameters.get("client") == "asyncnacos"
+
+
 def test_a_registry_address_keeps_credentials_path_and_query_on_the_first_host():
     url = RegistryConfig(address=" zookeeper://user:secret@zk1:2181,[::1]:2181/root?session=5 ").to_url()
 

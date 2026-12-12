@@ -27,9 +27,10 @@ from dubbo.utils import Latest, require_optional_dependency
 
 from ..base import NacosInstance, NacosNamingClient
 from ..exceptions import NacosError
+from ..storage import service_name
 from .connection import call, client_config, connect, release
 
-with require_optional_dependency("v2.nacos", extra="nacos"):
+with require_optional_dependency("v2.nacos", extra="nacos-sdk"):
     from v2.nacos import (
         BatchRegisterInstanceParam,
         DeregisterInstanceParam,
@@ -67,7 +68,7 @@ class SdkNacosNamingClient(NacosNamingClient):
 
     @asynccontextmanager
     async def keep_registered(self, service: str, group: str, instance: NacosInstance) -> AsyncGenerator[None]:
-        key = (_name(service), _name(group))
+        key = (service_name(service), service_name(group))
         keeper = object()
 
         await self._register(key, service, instance, keeper)
@@ -84,12 +85,12 @@ class SdkNacosNamingClient(NacosNamingClient):
         async def changed(instances: list[Instance] | None) -> None:
             latest.publish(_instances(instances))
 
-        service_name, group_name = _name(service), _name(group)
-        param = SubscribeServiceParam(service_name=service_name, group_name=group_name, subscribe_callback=changed)
+        stored, stored_group = service_name(service), service_name(group)
+        param = SubscribeServiceParam(service_name=stored, group_name=stored_group, subscribe_callback=changed)
         try:
             await call(naming.subscribe(param), f"watch {service}")
             # The SDK calls back only on a change, which a service already watched may not have.
-            listed = ListInstanceParam(service_name=service_name, group_name=group_name, healthy_only=None)
+            listed = ListInstanceParam(service_name=stored, group_name=stored_group, healthy_only=None)
             latest.publish(_instances(await call(naming.list_instances(listed), f"list {service}")))
             yield aiter(latest)
         finally:
@@ -211,10 +212,6 @@ class _RedoOnConnection(ConnectionEventListener):
 
     async def on_disconnect(self) -> None:
         pass
-
-
-def _name(name: str) -> str:
-    return name.replace("$", "___")
 
 
 def _batch(key: tuple[str, str], instances: dict[tuple[str, int], RegisterInstanceParam]) -> BatchRegisterInstanceParam:

@@ -71,7 +71,8 @@ optional parts, such as `pip install "apache-dubbo[zookeeper]"`:
 | Extra | Adds |
 |---|---|
 | `zookeeper` | ZooKeeper registry, configuration center and metadata report |
-| `nacos` | Nacos registry, configuration center and metadata report |
+| `nacos` | Nacos registry, configuration center and metadata report, on [asyncnacos](https://pypi.org/project/asyncnacos/) |
+| `nacos-sdk` | The official Nacos client, [nacos-sdk-python](https://pypi.org/project/nacos-sdk-python/), which `client=nacos-sdk` on a Nacos address selects |
 | `properties` | `.properties` configuration files |
 | `uvloop` | [uvloop](https://github.com/MagicStack/uvloop), which an application runs on with `uvloop.run(main())`; not on Windows |
 | `protoc` | `grpcio-tools`, to generate contracts from `.proto` files |

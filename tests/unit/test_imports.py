@@ -25,7 +25,7 @@ def test_importing_the_package_imports_none_of_the_generated_contracts() -> None
     # Generated contracts import the package itself, so the package reaches them only from functions.
     code = "import sys, dubbo; print(sorted(name for name in sys.modules if '._proto.' in name and name.endswith('_dubbo')))"
 
-    output = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+    output = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=60).stdout
 
     assert output.strip() == "[]"
 
@@ -40,4 +40,4 @@ def test_importing_the_package_imports_none_of_the_generated_contracts() -> None
     ],
 )
 def test_a_module_imports_first_in_a_fresh_interpreter(module) -> None:
-    subprocess.run([sys.executable, "-c", f"import {module}"], capture_output=True, text=True, check=True)
+    subprocess.run([sys.executable, "-c", f"import {module}"], capture_output=True, text=True, check=True, timeout=60)

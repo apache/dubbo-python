@@ -317,6 +317,7 @@ parsed: dict[str, object] = extensions.get(parse, "upper")("text")
         ["ty", "check", "--python-version", "3.10", "--output-format", "concise", str(valid)],
         capture_output=True,
         text=True,
+        timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -343,6 +344,7 @@ instance.not_a_method()
         ["ty", "check", "--python-version", "3.10", "--output-format", "concise", str(invalid)],
         capture_output=True,
         text=True,
+        timeout=60,
     )
     assert result.returncode != 0
     assert "invalid-argument-type" in result.stdout

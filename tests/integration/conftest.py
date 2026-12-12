@@ -28,6 +28,7 @@ from typing import Any
 import pytest
 from anyio import to_thread
 from kazoo.exceptions import NodeExistsError, NoNodeError
+from v2.nacos import ConfigParam, NacosConfigService
 
 from dubbo.extension import ApplicationScope
 from dubbo.protocol.triple import TripleProtocol
@@ -55,6 +56,37 @@ def zookeeper() -> str:
 def nacos() -> str:
     """The host:port of the Nacos that tests marked ``nacos`` use."""
     return os.environ[_SERVERS["nacos"]]
+
+
+@pytest.fixture(params=["nacos-sdk", "asyncnacos"])
+def nacos_client(request) -> str:
+    """The name of each Nacos client in turn, as the ``client`` URL parameter takes it."""
+    return request.param
+
+
+@pytest.fixture
+def nacos_url(nacos, nacos_client) -> str:
+    """The URL of the Nacos that tests marked ``nacos`` use, through the client that `nacos_client` names."""
+    return f"nacos://{nacos}?client={nacos_client}"
+
+
+async def _write_nacos_config(client: Any, data_id: str, group: str, content: str | None) -> None:
+    """Store ``content`` as ``data_id`` in ``group`` without comparing, or delete it for ``None``, through the library of ``client``."""
+    library = client._connected()
+    if not isinstance(library, NacosConfigService):
+        await (
+            library.remove(data_id, group=group) if content is None else library.publish(data_id, content, group=group)
+        )
+    elif content is None:
+        await library.remove_config(ConfigParam(data_id=data_id, group=group))
+    else:
+        await library.publish_config(ConfigParam(data_id=data_id, group=group, content=content))
+
+
+@pytest.fixture
+def write_nacos_config():
+    """Return `_write_nacos_config`, which writes as an operator's tool does; the framework has no deletion API."""
+    return _write_nacos_config
 
 
 @pytest.fixture
@@ -156,7 +188,8 @@ class NacosProxy:
             try:
                 for offset in (0, 1000):
                     self._servers.append(await asyncio.start_server(self._accept(offset), "127.0.0.1", port + offset))
-            except OSError:
+            # A port taken raises OSError; one above 64535 has no partner port and raises OverflowError.
+            except (OSError, OverflowError):
                 for server in self._servers:
                     server.close()
                 self._servers.clear()

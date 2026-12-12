@@ -113,7 +113,8 @@ def test_serve_forever_outside_the_main_thread_serves_until_cancelled(loop):
         except BaseException as error:
             outcome.append(error)
 
-    thread = threading.Thread(target=run)
+    # A thread still serving after the assertion fails does not keep the interpreter from exiting.
+    thread = threading.Thread(target=run, daemon=True)
     thread.start()
     thread.join(5)
 
