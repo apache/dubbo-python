@@ -17,7 +17,9 @@ Python services join the same registries as Dubbo Java and Dubbo Go services
 and call them, and are called by them, with the service discovery and
 traffic management of Dubbo built in.
 
-> The project is in beta: the API may change. Report bugs and request
+See the [3.0.0 release notes](RELEASE_NOTES.md) for changes since the beta and migration steps.
+
+> Report bugs and request
 > features in the [Apache Dubbo issue tracker](https://github.com/apache/dubbo/issues/new/choose),
 > with the component **Python SDK (apache/dubbo-python)**.
 

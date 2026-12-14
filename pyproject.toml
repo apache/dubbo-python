@@ -21,7 +21,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "apache-dubbo"
-version = "3.0.0b2"
+version = "3.0.0"
 description = "Python-native microservice RPC framework for Apache Dubbo"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -30,7 +30,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 keywords = ["dubbo", "microservices", "rpc", "service-discovery"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Framework :: AsyncIO",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",

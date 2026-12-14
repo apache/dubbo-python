@@ -106,8 +106,7 @@ modules of the protos in `src/dubbo/_proto`.
   and integration tests use loopback sockets and real ZooKeeper and Nacos.
   Interoperability evidence captured from a Java or Go peer is kept as a
   golden file.
-- While the project is in beta, an incorrect design is replaced rather than
-  kept beside its replacement.
+- Document the migration path for changes to the public API.
 
 ### Pull requests
 
@@ -142,3 +141,25 @@ A release manager tags `vX.Y.Z` on `main`, matching the version in
 with their checksums; the release manager signs them and calls a vote of the
 PMC on the dev mailing list, and uploads the sdist and wheel to PyPI once the
 vote passes.
+
+Run `bash scripts/release.sh` to rehearse from a clean checkout with uv.
+Move any existing `dist/candidate` aside first. Only the `apache-dubbo`
+wheel and sdist go to PyPI. The wheel includes `protoc-gen-python-dubbo`.
+The full Git source archive is for ASF distribution under `dubbo-python/`.
+The script tests a fresh wheel install and performs a dry run of the PyPI
+upload.
+
+Protect the GitHub environment `pypi` with reviewers and an allowlist for
+release tags. A PyPI project owner configures a [Trusted Publisher](https://docs.pypi.org/trusted-publishers/)
+for `apache/dubbo-python`, workflow `release.yml`, environment `pypi`.
+Set the environment variable `RELEASE_ENABLED=true` in GitHub after setup.
+No PyPI token is needed.
+
+Record the tag build's run ID and the SHA-512 of `SHA512SUMS` from its
+summary in the vote. After approval, promote the signed source to ASF
+distribution and manually run the [release workflow](.github/workflows/release.yml)
+on the same tag. Supply `candidate_run`, `manifest_sha512` and `vote_url`
+(the result thread on lists.apache.org). The reviewer must confirm the
+vote outcome, tag, commit and digest. The job verifies the original
+artifacts and publishes those bytes. If retention expires (at most
+30 days), start a new candidate and review.
