@@ -195,16 +195,16 @@ async def read_metadata(
     """
     if instance.storage is MetadataType.REMOTE:
         center = getattr(report, "url", None)
-        snapshot = Snapshot.for_center(center, "metadata", app, instance.revision) if center else None
+        snapshot = Snapshot.from_center(center, "metadata", app, instance.revision) if center else None
         if snapshot is None:
             return await report.get_app_metadata(app, instance.revision)
         try:
             info = await report.get_app_metadata(app, instance.revision)
         except (DubboError, OSError):
-            entry = await snapshot.read()
-            if entry is None:
+            text = await snapshot.read()
+            if text is None:
                 raise
-            cached = MetadataInfo.from_json(entry[0])
+            cached = MetadataInfo.from_json(text)
             if cached.app != app:
                 raise ValueError("cached metadata belongs to another application") from None
             return cached

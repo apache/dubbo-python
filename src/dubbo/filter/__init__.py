@@ -16,19 +16,10 @@
 # under the License.
 
 from .base import Filter, create_filters
-from .callback import MethodCallback
-from .capacity import ExhaustionListener
 from .chain import chain_filters, create_attempt_filters, create_service_filters
-from .telemetry import Metric, MetricExporter, Span, SpanExporter
 
 __all__ = [
-    "ExhaustionListener",
     "Filter",
-    "MethodCallback",
-    "Metric",
-    "MetricExporter",
-    "Span",
-    "SpanExporter",
     "chain_filters",
     "create_attempt_filters",
     "create_filters",

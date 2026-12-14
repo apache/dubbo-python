@@ -465,7 +465,7 @@ async def test_a_request_the_provider_sends_on_the_connection_of_a_caller_is_ign
             assert await users.forget("bob") is None
 
 
-async def test_connecting_takes_at_most_the_connect_timeout(protocol: DubboProtocol, user_service) -> None:
+async def test_connecting_takes_at_most_the_connect_timeout(protocol: DubboProtocol, user_service, on_time) -> None:
     # A listener that never answers the TLS handshake.
     async with await anyio.create_tcp_listener(local_host="127.0.0.1") as listener:
         port = listener.extra(SocketAttribute.local_port)
@@ -480,7 +480,7 @@ async def test_connecting_takes_at_most_the_connect_timeout(protocol: DubboProto
             await users.find("bob", 1)
 
     assert caught.value.status is Status.UNAVAILABLE
-    assert anyio.current_time() - started == pytest.approx(0.1)
+    on_time(anyio.current_time() - started, 0.1)
 
 
 async def test_a_call_tells_the_provider_the_time_left_before_the_callers_deadline(

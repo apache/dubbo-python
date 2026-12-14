@@ -243,7 +243,7 @@ async def test_closing_the_server_finishes_running_handlers_and_refuses_new_requ
 
 
 async def test_a_connection_attempted_while_the_server_closes_is_refused(
-    request_headers, response_headers, server_url, client_url
+    request_headers, response_headers, server_url, client_url, on_time
 ) -> None:
     release = anyio.Event()
     started = anyio.Event()
@@ -267,7 +267,7 @@ async def test_a_connection_attempted_while_the_server_closes_is_refused(
                 with anyio.fail_after(5), pytest.raises(H3ConnectionError):
                     await late.connect()
                 # Refused at once, not left to retransmit its handshake until it times out.
-                assert anyio.current_time() - started == pytest.approx(0, abs=0.01)
+                on_time(anyio.current_time() - started, 0)
             release.set()
             assert await stream.receive_response() == response_headers
 
@@ -307,6 +307,7 @@ async def test_a_server_that_announces_its_shutdown_moves_new_streams_to_another
             await first.wait_closed()
 
 
+@pytest.mark.memory_network
 async def test_a_connection_closed_on_its_idle_timeout_is_replaced_for_the_next_stream(
     request_headers, server_url, client_url
 ) -> None:
@@ -319,11 +320,18 @@ async def test_a_connection_closed_on_its_idle_timeout_is_replaced_for_the_next_
                     assert stream.stream_id == 0
                     await stream.receive_response()
                     await read_body(stream)
-                await anyio.sleep(1)
+                quiet = anyio.current_time()
+                connection = client._active_connection
+                assert connection is not None
+                await connection.wait_closed()
+                # The engine counts the timeout from its last packet, which may come a few microseconds after the
+                # response, more where the loop reads one datagram at a time.
+                assert anyio.current_time() - quiet == pytest.approx(0.2, abs=1e-3)
                 # A connection that went quiet is not a failure, but the next stream waits for a handshake.
                 assert (client.available, client.connected) == (True, False)
 
 
+@pytest.mark.memory_network
 async def test_connect_establishes_a_connection_without_a_stream_and_returns_at_once_while_connected(
     request_headers, server_url, client_url
 ) -> None:
@@ -477,7 +485,7 @@ async def test_an_address_that_cannot_be_dialed_falls_back_to_the_next(
 
 
 async def test_an_address_that_never_answers_leaves_the_next_its_share_of_the_connect_timeout(
-    monkeypatch, request_headers, server_url, client_url
+    monkeypatch, request_headers, server_url, client_url, on_time
 ) -> None:
     async with AioHttpServer(server_url(), h3=echo) as server:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
@@ -496,11 +504,11 @@ async def test_an_address_that_never_answers_leaves_the_next_its_share_of_the_co
                 await client.open_stream(request_headers, end_stream=True) as stream,
             ):
                 assert await stream.receive_response() == ((b":status", b"200"),)
-                assert anyio.current_time() - started == pytest.approx(2, abs=0.1)
+                on_time(anyio.current_time() - started, 2)
 
 
 async def test_a_server_that_never_answers_fails_the_attempt_when_the_connect_timeout_ends(
-    request_headers, client_url
+    request_headers, client_url, on_time
 ) -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
         silent.bind(("127.0.0.1", 0))
@@ -510,7 +518,7 @@ async def test_a_server_that_never_answers_fails_the_attempt_when_the_connect_ti
             with pytest.raises(H3ConnectionError, match=r"failed to connect to 127\.0\.0\.1"):
                 await client.open_stream(request_headers, end_stream=True)
 
-            assert anyio.current_time() - started == pytest.approx(1.5, abs=0.05)
+            on_time(anyio.current_time() - started, 1.5)
             assert not client.available
 
 

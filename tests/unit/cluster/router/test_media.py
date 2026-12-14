@@ -45,7 +45,9 @@ async def test_a_media_cache_never_restores_a_provider_eliminated_by_an_earlier_
         assert caught.value.status == Status.FAILED_PRECONDITION
 
 
-async def test_a_preferred_registry_with_old_providers_cannot_hide_a_compatible_registry(provider, call):
+async def test_each_registry_routes_its_own_providers_and_the_one_chosen_ends_a_call_none_of_them_serves(
+    provider, call
+):
     url = URL(protocol="consumer", parameters={"tri.content-type": HTTP_JSON})
     old = provider("old")
     new = provider("new", query="tri.content-types=application/json")
@@ -53,12 +55,12 @@ async def test_a_preferred_registry_with_old_providers_cannot_hide_a_compatible_
         url.update_parameters({"registry.preferred": "true"}), StaticDirectory([old], [MediaRouter(url)])
     )
     fallback = await create_cluster(url, StaticDirectory([new], [MediaRouter(url)]))
-    outer = await create_cluster(
-        url.update_parameters({"cluster": "zone-aware"}),
-        StaticDirectory([primary, fallback], [MediaRouter(url, nested=True)]),
-    )
+    outer = await create_cluster(url.update_parameters({"cluster": "zone-aware"}), StaticDirectory([primary, fallback]))
     try:
-        assert (await outer.invoke(call)).value == "new"
-        assert (old.calls, new.calls) == (0, 1)
+        result = await outer.invoke(call)
+
+        assert isinstance(result.error, IncompatibleMedia)
+        assert (result.error.status, old.calls, new.calls) == (Status.FAILED_PRECONDITION, 0, 0)
+        assert (await fallback.invoke(call)).value == "new"
     finally:
         await outer.aclose()

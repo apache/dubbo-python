@@ -430,7 +430,13 @@ class PooledInvoker(Invoker, Generic[_ConnectionT]):
 
     @property
     def available(self) -> bool:
-        return not self._closed and any(client.available for client in self._connections)
+        if self._closed:
+            return False
+
+        connections = self._connections
+        if len(connections) == 1:
+            return connections[0].available
+        return any(client.available for client in connections)
 
     def _select_client(self) -> _ConnectionT:
         connections = self._connections

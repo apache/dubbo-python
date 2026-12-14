@@ -107,7 +107,7 @@ class TripleInvoker(PooledInvoker[TripleClient]):
         messages: Mapping[DispatchKey, GrpcMessages],
         clients: ClientPool[TripleClient],
     ) -> None:
-        """``messages`` tells how the values of each method of ``definition`` travel in ``serialization``."""
+        """``messages`` tells how the values of each method of ``definition`` travel in ``serialization``, but for those ``url`` names a content type for."""
         if not url.get_parameter(RETURN_KEY, boolean, True) or not all(
             url.get_method_parameters(RETURN_KEY, boolean).values()
         ):
@@ -134,12 +134,15 @@ class TripleInvoker(PooledInvoker[TripleClient]):
 
         self._definition = definition
         self._media = url.get_parameter(TRI_CONTENT_TYPE_KEY, media_type, None)
+        self._http1 = url.parameters.get(TRI_HTTP_VERSION_KEY) == "1.1"
         self._method_media = url.get_method_parameters(TRI_CONTENT_TYPE_KEY, media_type)
         self._formats: dict[tuple[DispatchKey, str], GrpcMethod | HttpMethod] = {}
-        self._methods = {}
-        for method in definition.methods:
-            key = method_key(definition, method.name, method)
-            self._methods[key] = self._grpc_method(method, messages[key])
+        # Every method of the service, and the call of each that travels in the serialization of the reference:
+        # those the reference names no content type for.
+        self._keys = {method_key(definition, method.name, method): method for method in definition.methods}
+        self._methods = {
+            key: self._grpc_method(method, messages[key]) for key, method in self._keys.items() if key in messages
+        }
         self._generic: tuple[GrpcMethod, JavaSerialization] | None = None
         self._timeouts = {
             method.name: method_timeout(url, method.name)
@@ -161,7 +164,7 @@ class TripleInvoker(PooledInvoker[TripleClient]):
                 invocation = _checked(invocation, media)
             except ValueError as error:
                 return Result(error=RpcError(Status.INVALID_ARGUMENT, str(error)))
-        if self._url.parameters.get(TRI_HTTP_VERSION_KEY) == "1.1" and (media is None or not is_http(media)):
+        if self._http1 and (media is None or not is_http(media)):
             return Result(error=RpcError(Status.INVALID_ARGUMENT, "HTTP/1.1 requires a unary HTTP content type"))
         if invocation.generic is not None:
             if media not in (None, PROTO):
@@ -176,12 +179,15 @@ class TripleInvoker(PooledInvoker[TripleClient]):
                 return Result(error=RpcError(Status.UNIMPLEMENTED, message))
             timeout = method_timeout(self._url, invocation.method)
         else:
-            key = method_key(self._definition, invocation.method, invocation.definition)
-            known = self._methods.get(key)
-            if known is None:
+            # A name that is a key itself has no overloads to tell apart.
+            name = invocation.method
+            key = name if name in self._keys else method_key(self._definition, name, invocation.definition)
+            if key not in self._keys:
                 return Result(error=RpcError(Status.UNIMPLEMENTED, f"the service has no method {invocation.method!r}"))
-            method, arguments, timeout = known, invocation.arguments, self._timeouts.get(invocation.method)
-            if media is not None:
+            arguments, timeout = invocation.arguments, self._timeouts.get(invocation.method)
+            if media is None:
+                method = self._methods[key]
+            else:
                 try:
                     method = self._selected(key, invocation.definition, media)
                 except (TypeError, ValueError, ExtensionError) as error:

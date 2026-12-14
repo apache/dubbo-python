@@ -20,16 +20,15 @@
 import asyncio
 import gc
 import inspect
-import ipaddress
 import math
-import selectors
 import socket
-import sys
 import threading
+import time
 import traceback
 import typing
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 from typing import Any, Self
 
 import anyio
@@ -43,6 +42,8 @@ from dubbo.transport.nacos import NacosConfigClient
 from dubbo.transport.zookeeper import ZookeeperClient
 from dubbo.url import URL
 from dubbo.utils import Latest
+
+from .loops import MemoryNetworkLoop, VirtualClock, VirtualClockLoop
 
 _H2_REQUEST_HEADERS = (
     (b":method", b"POST"),
@@ -315,166 +316,24 @@ class MemoryNacosConfigClient(NacosConfigClient):
         return self
 
 
-# Real time an idle event loop waits for I/O before its clock jumps, so that bytes between its sockets arrive first.
-_SETTLE = 0.005
-# Bytes read at once of those the poller sent itself; it sends one for each wait.
-_PROBE_READ = 4096
-
-_Poller = asyncio.IocpProactor if sys.platform == "win32" else selectors.DefaultSelector  # ty: ignore[unresolved-attribute]
-_Loop = asyncio.ProactorEventLoop if sys.platform == "win32" else asyncio.SelectorEventLoop  # ty: ignore[unresolved-attribute]
-
-
-class _JumpingPoller(_Poller):
-    """Waits for I/O, and moves its clock to the next timer of its loop when none comes and no thread works for it.
-
-    Before each wait it sends a byte over a loopback connection of its own. The clock moves only once that byte
-    has arrived, as do then the bytes the loop wrote to its loopback sockets before: a host that is slow to carry
-    them so delays the jump, and no deadline passes while what would have met it is on its way.
-    """
-
-    def __init__(self, working: Callable[[], bool]) -> None:
-        super().__init__()
-        self.now = 0.0
-        self._working = working
-        # The loopback connection, made for the first wait, and the bytes sent over it that have not arrived.
-        self._probe: tuple[socket.socket, socket.socket] | None = None
-        self._probing = 0
-
-    def select(self, timeout: float | None = None) -> typing.Any:
-        # Without a timeout the loop waits for I/O alone; with a zero one it has callbacks ready.
-        if not timeout:
-            return super().select(timeout)
-        if self._probe is None:
-            self._probe = _loopback_pair()
-        sending, receiving = self._probe
-        self._probing += sending.send(b"\0")
-        events = super().select(min(timeout, _SETTLE))
-        with suppress(BlockingIOError):
-            self._probing -= len(receiving.recv(_PROBE_READ))
-        if not events and not self._probing and not self._working():
-            self.now += timeout
-        return events
-
-    def close(self) -> None:
-        if self._probe is not None:
-            for end in self._probe:
-                end.close()
-            self._probe = None
-        super().close()
-
-
-def _loopback_pair() -> tuple[socket.socket, socket.socket]:
-    """Return the two ends of a TCP connection over the loopback interface, neither of which blocks."""
-    with socket.create_server(("127.0.0.1", 0)) as listener:
-        sending = socket.create_connection(listener.getsockname()[:2])
-        receiving, _ = listener.accept()
-    sending.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    sending.setblocking(False)
-    receiving.setblocking(False)
-    return sending, receiving
-
-
-class VirtualClockLoop(_Loop):
-    """The default event loop of the platform, on a clock that starts at 0 and moves only while every task waits.
-
-    A deadline then passes exactly when it is due, whatever the speed or clock of the host.
-    """
-
-    def __init__(self) -> None:
-        self._poller = _JumpingPoller(self._working)
-        super().__init__(self._poller)
-        # Timers this close to due run at once; the resolution of the host's clock, 15.6 ms on Windows, would run them
-        # early, while a jump lands on them to within a rounding.
-        self._clock_resolution = 1e-9
-        # The functions running in an executor, or waiting for a thread to run them in.
-        self._executing = 0
-        self._executing_lock = threading.Lock()
-        # The threads of AnyIO, which the tests give the loop from inside a task.
-        self.thread_limiter: anyio.CapacityLimiter | None = None
-        # Connects to this host under way, which a busy host may take longer than the settle time to finish.
-        self._connecting = 0
-
-    def time(self) -> float:
-        return self._poller.now
-
-    def rewind(self, now: float) -> None:
-        """Move the clock back to ``now``, which a test does between runs of an operation that each take its time.
-
-        Only the timers of tasks that outlive the operation may be pending, as the deadline of a test, which move with it.
-        """
-        assert now <= self._poller.now
-        self._poller.now = now
-
-    def run_in_executor(self, executor: typing.Any, func: Callable[..., typing.Any], *args: typing.Any) -> typing.Any:
-        # A function counts until it returns in its thread, even after its future was cancelled; one cancelled before
-        # it started counts until then.
-        started = False
-
-        def run() -> typing.Any:
-            nonlocal started
-            with self._executing_lock:
-                started = True
-            try:
-                return func(*args)
-            finally:
-                with self._executing_lock:
-                    self._executing -= 1
-
-        def never_started(_: object) -> None:
-            nonlocal started
-            with self._executing_lock:
-                if not started:
-                    started = True
-                    self._executing -= 1
-
-        with self._executing_lock:
-            self._executing += 1
-        future = super().run_in_executor(executor, run)
-        future.add_done_callback(never_started)
-        return future
-
-    async def shutdown_default_executor(self, *args: typing.Any) -> None:
-        # The thread that joins the executor's threads works for the loop until they have ended.
-        with self._executing_lock:
-            self._executing += 1
-        try:
-            await super().shutdown_default_executor(*args)
-        finally:
-            with self._executing_lock:
-                self._executing -= 1
-
-    async def sock_connect(self, sock: typing.Any, address: typing.Any) -> None:
-        # A connect elsewhere may never finish, as in a test of a connect timeout, so only this host's counts.
-        if not _is_loopback(address[0]):
-            return await super().sock_connect(sock, address)
-        self._connecting += 1
-        try:
-            return await super().sock_connect(sock, address)
-        finally:
-            self._connecting -= 1
-
-    def _working(self) -> bool:
-        return (
-            self._executing > 0
-            or self._connecting > 0
-            or (self.thread_limiter is not None and self.thread_limiter.borrowed_tokens > 0)
-        )
-
-
-def _is_loopback(host: str) -> bool:
-    try:
-        return ipaddress.ip_address(host.partition("%")[0]).is_loopback
-    except ValueError:
-        return host == "localhost"
-
-
 _AGAINST_SERVERS = ("zookeeper", "nacos")
+_INTEGRATION = Path(__file__).parent / "integration"
+# Real seconds an integration test may take before it fails as hanging.
+_INTEGRATION_BOUND = 60
+
+
+def _integration(node: pytest.Item) -> bool:
+    return node.path.is_relative_to(_INTEGRATION)
 
 
 @pytest.fixture
 def anyio_backend(request: pytest.FixtureRequest) -> tuple[str, dict[str, typing.Any]]:
-    """The virtual clock, except in a test that waits for a server, a thread or a process, which run in real time."""
-    if any(request.node.get_closest_marker(marker) for marker in (*_AGAINST_SERVERS, "real_clock")):
+    """The virtual clock for a unit test, and real time for an integration test, which carries bytes between sockets,
+    and for a test that waits for a thread or a process; the virtual clock over memory sockets for a test marked
+    ``memory_network``."""
+    if request.node.get_closest_marker("memory_network"):
+        return "asyncio", {"loop_factory": MemoryNetworkLoop}
+    if _integration(request.node) or request.node.get_closest_marker("real_clock"):
         return "asyncio", {}
     return "asyncio", {"loop_factory": VirtualClockLoop}
 
@@ -497,12 +356,13 @@ async def _bound_runtime(anyio_backend: object, request: pytest.FixtureRequest) 
     ):
         yield
     else:
-        with anyio.fail_after(10) as scope:
+        bound = _INTEGRATION_BOUND if _integration(request.node) else 10
+        with anyio.fail_after(bound) as scope:
             # A test that keeps its event loop busy never moves the clock, so it fails after as long in real time.
             loop = asyncio.get_running_loop()
-            if isinstance(loop, VirtualClockLoop):
+            if isinstance(loop, VirtualClock):
                 loop.thread_limiter = anyio.to_thread.current_default_thread_limiter()
-            watchdog = threading.Timer(10, loop.call_soon_threadsafe, (setattr, scope, "deadline", -math.inf))
+            watchdog = threading.Timer(bound, loop.call_soon_threadsafe, (setattr, scope, "deadline", -math.inf))
             watchdog.start()
             try:
                 yield
@@ -511,6 +371,25 @@ async def _bound_runtime(anyio_backend: object, request: pytest.FixtureRequest) 
 
     if request.node.get_closest_marker("nacos"):
         gc.collect()
+
+
+# Real seconds a busy host may run a deadline late, which an integration test that times its operations allows.
+_LATE = 1.0
+
+
+@pytest.fixture
+def on_time() -> Callable[[float, float], None]:
+    """Return a check that an operation took ``expected`` real seconds: none sooner, and no later than a busy host runs.
+
+    An integration test runs in real time, so it makes a wrong implementation take longer than that.
+    """
+    # A timer of the event loop runs up to a tick of the host's clock early, 15.6 ms on Windows.
+    tick = time.get_clock_info("monotonic").resolution
+
+    def check(elapsed: float, expected: float) -> None:
+        assert expected - tick <= elapsed < expected + _LATE, f"took {elapsed:.3f} seconds instead of {expected:g}"
+
+    return check
 
 
 @pytest.fixture
@@ -697,7 +576,7 @@ async def _cancel_at_every_step(
             error.add_note(f"the run was cancelled as the loop began its step {step}")
             raise
         # The time of each run, which the deadline of the test would add up, starts over.
-        if isinstance(loop, VirtualClockLoop):
+        if isinstance(loop, VirtualClock):
             loop.rewind(began)
         if not steps.fired:
             assert step > 1, "the run ends before the loop takes a step"

@@ -35,9 +35,6 @@ from dubbo.url import URL
 
 pytestmark = pytest.mark.anyio
 
-# grpcio calls through threads of its own and keeps its deadlines on the real clock.
-_grpcio = pytest.mark.real_clock
-
 
 class _Broken(ServiceInvoker):
     async def invoke(self, invocation: Invocation):
@@ -125,7 +122,6 @@ async def _grpcio_error(
     return raised.value
 
 
-@_grpcio
 @pytest.mark.parametrize("mutual", [False, True], ids=["tls", "mtls"])
 async def test_a_secure_grpc_peer_can_call_triple_across_multiple_http2_windows(impl, mutual):
     directory = Path(__file__).resolve().parents[3] / "certificates"
@@ -155,7 +151,6 @@ async def test_a_secure_grpc_peer_can_call_triple_across_multiple_http2_windows(
             assert await call(StringValue(value=value), timeout=3) == StringValue(value=value + "|-")
 
 
-@_grpcio
 async def test_a_grpcio_unary_call_carries_metadata_both_ways_compressed(protocol, impl, export):
     exporter = await export(protocol, impl)
     metadata = (
@@ -177,7 +172,6 @@ async def test_a_grpcio_unary_call_carries_metadata_both_ways_compressed(protoco
     assert [value for key, value in trailers if key == "tag"] == ["a", "b"]
 
 
-@_grpcio
 async def test_a_grpcio_client_calls_a_triple_server_stream(protocol, impl, export):
     exporter = await export(protocol, impl)
 
@@ -186,7 +180,6 @@ async def test_a_grpcio_client_calls_a_triple_server_stream(protocol, impl, expo
         assert [event.value async for event in count(StringValue(value="3"))] == ["0", "1", "2"]
 
 
-@_grpcio
 async def test_a_grpcio_client_calls_a_triple_client_stream(protocol, impl, export):
     exporter = await export(protocol, impl)
 
@@ -195,7 +188,6 @@ async def test_a_grpcio_client_calls_a_triple_client_stream(protocol, impl, expo
         assert await join(iter([StringValue(value="a"), StringValue(value="b")])) == StringValue(value="a,b")
 
 
-@_grpcio
 async def test_a_grpcio_client_calls_a_triple_bidi_stream(protocol, impl, export):
     exporter = await export(protocol, impl)
 
@@ -206,14 +198,12 @@ async def test_a_grpcio_client_calls_a_triple_bidi_stream(protocol, impl, export
     assert answers == ["X", "Y"]
 
 
-@_grpcio
 async def test_a_grpcio_client_receives_a_triple_rpc_error_with_its_message(protocol, impl, export):
     error = await _grpcio_error(await export(protocol, impl), "Say", "rpc")
 
     assert (error.code(), error.details()) == (grpc.StatusCode.ABORTED, "失败 100%")
 
 
-@_grpcio
 async def test_a_grpcio_client_receives_triple_error_details(protocol, impl, export):
     error = await _grpcio_error(await export(protocol, impl), "Say", "details")
 
@@ -223,14 +213,12 @@ async def test_a_grpcio_client_receives_triple_error_details(protocol, impl, exp
     assert [detail.value for detail in details.details] == [StringValue(value="value").SerializeToString()]
 
 
-@_grpcio
 async def test_a_grpcio_client_calling_an_unknown_method_receives_unimplemented(protocol, impl, export):
     error = await _grpcio_error(await export(protocol, impl), "Nope", "x")
 
     assert error.code() is grpc.StatusCode.UNIMPLEMENTED
 
 
-@_grpcio
 async def test_a_triple_handler_whose_caller_gives_up_finishes_its_shielded_work_first(protocol, impl, export):
     committed = anyio.Event()
 
@@ -249,7 +237,6 @@ async def test_a_triple_handler_whose_caller_gives_up_finishes_its_shielded_work
         await committed.wait()
 
 
-@_grpcio
 async def test_a_grpcio_deadline_ends_and_cancels_the_triple_handler(protocol, impl, export):
     error = await _grpcio_error(await export(protocol, impl), "Say", "sleep", timeout=0.2)
 

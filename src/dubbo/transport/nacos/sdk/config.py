@@ -60,8 +60,8 @@ class SdkNacosConfigClient(NacosConfigClient):
     that Nacos refuses, such as one with ``*``, holds no configuration: it is
     read as ``None`` and watched as ``None`` that never changes, with one
     warning, since Nacos would fail the other watches sent with it. An
-    update whose writes keep conflicting with others fails after ten
-    seconds.
+    update whose reads or writes keep conflicting with the writes of others
+    fails after ten seconds.
     """
 
     def __init__(self, url: URL) -> None:
@@ -85,22 +85,27 @@ class SdkNacosConfigClient(NacosConfigClient):
         deadline = anyio.current_time() + _CAS_TIMEOUT
         wait = _CAS_FIRST_WAIT
         while True:
-            current = await self._read(config, data_id, group)
-            content = change(current)
-            if content == current:
-                return
-
-            expected = hashlib.md5(current.encode()).hexdigest() if current else _MISSING_MD5
-            param = ConfigParam(data_id=data_id, group=group, content=content, cas_md5=expected)
-            # The write applies only to the content read; a write that another made in between is a conflict.
             try:
-                if await call(config.publish_config(param), f"write {data_id}"):
+                current = await self._read(config, data_id, group)
+            except _Declined:
+                # Nacos declines a read while another client writes the configuration.
+                pass
+            else:
+                content = change(current)
+                if content == current:
                     return
-            except NacosError as error:
-                if not _conflicts(error.__cause__):
-                    raise
 
-            # A conflict reads again after a pause, unless the pause would end past the deadline.
+                expected = hashlib.md5(current.encode()).hexdigest() if current else _MISSING_MD5
+                param = ConfigParam(data_id=data_id, group=group, content=content, cas_md5=expected)
+                # The write applies only to the content read; a write that another made in between is a conflict.
+                try:
+                    if await call(config.publish_config(param), f"write {data_id}"):
+                        return
+                except NacosError as error:
+                    if not _conflicts(error.__cause__):
+                        raise
+
+            # A conflict or a declined read reads again after a pause, unless the pause would end past the deadline.
             pause = random.uniform(wait / 2, wait)
             if anyio.current_time() + pause > deadline:
                 raise NacosError(f"cannot write {data_id}: it kept changing")
@@ -180,14 +185,19 @@ class SdkNacosConfigClient(NacosConfigClient):
     @staticmethod
     async def _read(config: NacosConfigService, data_id: str, group: str) -> str | None:
         content = await call(config.get_config(ConfigParam(data_id=data_id, group=group)), f"read {data_id}")
-        # nacos-sdk-python 3.2.0 answers a failed read with the (content, key) pair of its local cache.
+        # nacos-sdk-python 3.2.0 answers a read that Nacos declines, as it does while the configuration is being
+        # written, with the (content, key) pair of its local cache.
         if isinstance(content, tuple):
             content = content[0]
             if not content:
-                raise NacosError(f"cannot read {data_id}: the server failed and the local cache holds nothing")
+                raise _Declined(f"cannot read {data_id}: the server failed and the local cache holds nothing")
 
         # The SDK returns an empty text for a configuration that does not exist, which Nacos never stores.
         return content or None
+
+
+class _Declined(NacosError):
+    """Nacos declined a read, and the local cache holds no copy of the configuration."""
 
 
 def _conflicts(error: BaseException | None) -> bool:

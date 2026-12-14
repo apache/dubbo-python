@@ -48,7 +48,6 @@ From the API down to the transport:
 | Configuration | Code, YAML, JSON, properties files and environment variables, layered; configuration centers on ZooKeeper and Nacos |
 | Service discovery | ZooKeeper and Nacos registries; application-level and interface-level discovery; local and remote metadata |
 | Traffic management | Load balancing: random, round robin, least active, consistent hash. Cluster fault tolerance: failover, failfast, failsafe, failback, forking, broadcast, available, zone-aware and mergeable. Routing: condition and tag rules, dynamic configuration rules. Filters |
-| Observability | Application-local metrics and Prometheus text, W3C trace propagation and span exporters, readiness and lifecycle state |
 | Protocols | Triple over HTTP/2 and HTTP/3, compatible with gRPC, with health checks and reflection; Dubbo. TLS and mutual TLS; gzip, deflate and bzip2 compression |
 | Plain HTTP | Unary methods as JSON over HTTP/1.1, HTTP/2 and HTTP/3, off by default: routes with path, query, header, cookie, body and form parameters; an OpenAPI document; CORS |
 | Serialization | Protobuf, Hessian 2, JSON and MessagePack; pydantic models in contracts |
@@ -170,8 +169,6 @@ greeter = app.refer(Greeter)
 
 ## Learn more
 
-- [Configuration guide](CONFIGURATION.md) covers service and reference
-  defaults, registry recovery, call policies, TLS, authentication and metrics.
 - [Samples](https://github.com/apache/dubbo-python/tree/main/samples): step by step, from a first call to streaming,
   registries and traffic management; working with Java, Go and gRPC; and
   using Dubbo with other Python libraries.

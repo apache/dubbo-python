@@ -39,8 +39,6 @@ from dubbo.url import APPLICATION_SCOPE, URL
 pytestmark = pytest.mark.anyio
 
 
-# The SDK connects through the threads of grpcio.
-@pytest.mark.real_clock
 @pytest.mark.parametrize("client_type", [SdkNacosConfigClient, SdkNacosNamingClient], ids=["config", "naming"])
 async def test_a_cancelled_connection_leaves_no_task_of_the_sdk(client_type: type) -> None:
     before = asyncio.all_tasks()
@@ -297,8 +295,6 @@ async def _until_read(client: Any, data_id: str, group: str, expected: Callable[
             await anyio.sleep(0.05)
 
 
-# The SDK connects through the threads of grpcio.
-@pytest.mark.real_clock
 @pytest.mark.parametrize("client_type", [SdkNacosConfigClient, SdkNacosNamingClient], ids=["config", "naming"])
 async def test_sdk_client_of_a_server_that_is_away_fails_to_connect_and_leaves_no_task(client_type: type) -> None:
     before = asyncio.all_tasks()

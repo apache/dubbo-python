@@ -430,14 +430,12 @@ Python attaches to every call in the block. Java attaches to the next call
 only: the Java client attaches the trace id before `sayHello` and
 `getUser(1)`, and `getUser(42)` arrives without one.
 
-### Test authentication and trace propagation locally
+### Test authentication locally
 
 The `AuthProbe` Java class and the Python tests make direct Triple calls
 in both directions with the `basic` and `accesskey` authenticators. They
-use fixed test credentials on loopback. The Java provider also returns
-the W3C trace parent and baggage it received. The Java client sets a
-parent through `RpcContext`. These calls need the JDK, Maven and the
-Python development environment. Leave TCP port 50052 free.
+use fixed test credentials on loopback. These calls need the JDK, Maven
+and the Python development environment. Leave TCP port 50052 free.
 
 Run from the Python repository root. The default is the Dubbo version
 from the sample POM. To select another version, set
@@ -450,8 +448,7 @@ DUBBO_TEST_JAVA_VERSION=3.3.0 uv run --locked pytest -q tests/integration/test_s
 
 For the complete Java set, start the sample registries on their default
 ports and use `-k java_sample`. Run it separately from other tests binding
-the sample ports. See the [configuration guide](../../../CONFIGURATION.md)
-for service and reference options.
+the sample ports.
 
 ## Next
 

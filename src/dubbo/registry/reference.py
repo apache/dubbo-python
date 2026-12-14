@@ -29,7 +29,6 @@ from dubbo.constants import (
     DEFAULT_ROUTERS,
     GROUP_KEY,
     INTERFACE_KEY,
-    LOCAL_PROTOCOL,
     MESH_ENABLE_KEY,
     PREFERRED_KEY,
     PROTOCOL_KEY,
@@ -38,6 +37,7 @@ from dubbo.constants import (
     REGISTRY_PREFERRED_KEY,
     REGISTRY_ZONE_KEY,
     ROUTER_KEY,
+    SCOPE_KEY,
     THREADS_KEY,
     UNLOAD_CLUSTER_RELATED_KEY,
     VERSION_KEY,
@@ -47,16 +47,12 @@ from dubbo.constants import (
 )
 from dubbo.extension import ApplicationScope
 from dubbo.filter import chain_filters, create_attempt_filters, create_filters
-from dubbo.filter.callback import CallbackFilter
 from dubbo.filter.capacity import CapacityFilter
-from dubbo.filter.policy import PolicyFilter
-from dubbo.filter.telemetry import observe
 from dubbo.protocol import get_protocol
-from dubbo.protocol.listener import listen_to_provider
 from dubbo.protocol.local import LocalInvoker
 from dubbo.rpc.definition import Service
 from dubbo.rpc.invocation import Invoker
-from dubbo.url import METHOD_CALLBACKS, METHOD_POLICIES, URL
+from dubbo.url import URL
 from dubbo.utils import Latest, create_background_task_group
 from dubbo.utils.cache import Snapshot
 from dubbo.utils.converters import boolean, comma_separated
@@ -103,25 +99,25 @@ async def refer(
     `dubbo.registry.consumer.register_consumer` describes.
     If supplied, ``directories`` collects the registry directories for the startup check.
 
+    A reference whose ``scope`` is ``local`` calls the service its own
+    application serves locally instead, as `dubbo.protocol.local.LocalInvoker`
+    describes, through the same filters.
+
     Raises:
         RuntimeError: ``url`` or a registry belongs to no running application.
         ValueError: A parameter of ``url`` or of a registry is invalid.
         ZookeeperError: A ZooKeeper registry cannot be reached.
     """
-    if url.protocol == LOCAL_PROTOCOL:
-        invoker = await _observe(LocalInvoker(url))
+    if url.parameters.get(SCOPE_KEY) == "local":
+        invoker = await _with_attempt_filters(LocalInvoker(url))
     else:
         url = url.replace(host=await registered_host(url.host, registries))
         invoker = await _create_invoker(url, definition, providers, registries, directories)
     async with aclosing(invoker), register_consumer(url, definition, registries, generic=generic):
         filters = create_filters(url.get_parameter(REFERENCE_FILTER_KEY, comma_separated, ()), url)
-        if METHOD_POLICIES in url.attributes:
-            filters.insert(0, PolicyFilter(url, consumer=True))
         if THREADS_KEY in url.parameters:
             filters.insert(0, CapacityFilter(url, consumer=True))
-        if METHOD_CALLBACKS in url.attributes:
-            filters.insert(0, CallbackFilter(url))
-        yield chain_filters(invoker, observe(filters, url, "client"))
+        yield chain_filters(invoker, filters)
 
 
 async def _create_invoker(
@@ -183,10 +179,7 @@ async def _create_invoker(
     # As in Java ReferenceConfig, the last registry selects the outer cluster.
     # Each directory keeps the reference's policy for its own providers.
     policy = registries[-1].parameters.get(CLUSTER_KEY, ZONE_AWARE_CLUSTER)
-    return await create_cluster(
-        url.update_parameters({CLUSTER_KEY: policy}),
-        StaticDirectory(invokers, [MediaRouter(url, direct=True, nested=True)]),
-    )
+    return await create_cluster(url.update_parameters({CLUSTER_KEY: policy}), StaticDirectory(invokers))
 
 
 def _choice(registry: URL) -> dict[str, str]:
@@ -229,7 +222,7 @@ async def _refer_registry(
     def watch(
         kind: str, subscribe: Callable[[str], AbstractAsyncContextManager[AsyncIterator[list[URL]]]], target: URL
     ) -> AbstractAsyncContextManager[AsyncIterator[list[URL]]]:
-        snapshot = Snapshot.for_center(
+        snapshot = Snapshot.from_center(
             registry,
             kind,
             url.parameters.get(APPLICATION_KEY),
@@ -285,7 +278,7 @@ async def _refer_registry(
         return clusters[0]
     return await create_cluster(
         url.update_parameters({CLUSTER_KEY: ZONE_AWARE_CLUSTER}),
-        StaticDirectory(clusters, [MediaRouter(url, nested=True)]),
+        StaticDirectory(clusters),
     )
 
 
@@ -350,14 +343,13 @@ async def _subscribe(
 async def _refer_provider(provider: URL, definition: Service, scope: ApplicationScope) -> Invoker:
     """Return the invoker of ``provider``, each attempt on it through the filters its settings add; the caller closes it."""
     protocol = await get_protocol(provider.protocol, scope)
-    return await _observe(await protocol.refer(provider, definition))
+    return await _with_attempt_filters(await protocol.refer(provider, definition))
 
 
-async def _observe(invoker: Invoker) -> Invoker:
+async def _with_attempt_filters(invoker: Invoker) -> Invoker:
+    """Return ``invoker`` with each attempt through the filters its URL adds; on failure, close it."""
     try:
-        return await listen_to_provider(
-            chain_filters(invoker, observe(create_attempt_filters(invoker.url), invoker.url, "attempt"))
-        )
+        return chain_filters(invoker, create_attempt_filters(invoker.url))
     except BaseException:
         await invoker.aclose()
         raise

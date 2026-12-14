@@ -83,6 +83,11 @@ def test_serving_uses_the_received_attachments_and_restores_the_callers_block():
         assert dict(attachments_to_send()) == {"tenant": "caller"}
 
 
+def test_the_generic_mode_of_a_served_call_is_not_sent_with_the_calls_its_handler_makes():
+    with serving({"tenant": "t1", "generic": "true"}, peer=None):
+        assert dict(attachments_to_send()) == {"tenant": "t1"}
+
+
 def test_response_attachments_belong_to_the_innermost_calling_block():
     with dubbo.outgoing() as caller:
         with serving({}, peer=None):

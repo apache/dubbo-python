@@ -30,7 +30,6 @@ from anyio.abc import TaskGroup, TaskStatus
 from dubbo.constants import INTERFACE_KEY
 from dubbo.exceptions import DubboError
 from dubbo.extension import Resource
-from dubbo.filter.telemetry import center_failure
 from dubbo.metadata import MetadataInfo, MetadataReport, get_metadata_report
 from dubbo.metadata.instance import InstanceMetadata, read_metadata
 from dubbo.url import APPLICATION_SCOPE, METADATA_CONSUMER_URL, URL
@@ -92,7 +91,7 @@ async def subscribe_by_instance(
     resolver = await registry.scope.share(
         (_InstanceResolver, registry), lambda: _InstanceResolver(instances, report, consumer, registry)
     )
-    with check_center(report_url(registry), metadata=True):
+    with check_center(report_url(registry)):
         async with resolver.subscribe(interface, apps) as snapshots:
             yield snapshots
 
@@ -436,7 +435,6 @@ class _AppMetadata:
                     if info is not None and info.app != self.app:
                         raise ValueError("the metadata belongs to another application")
                 except (DubboError, OSError, ValueError) as error:
-                    center_failure(self.consumer, metadata=True)
                     _logger.warning(
                         "Cannot read metadata of %s at %s:%d revision %s (%s), retrying",
                         self.app,

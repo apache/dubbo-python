@@ -26,20 +26,31 @@ from dubbo.protocol.media import JSON, PROTO, IncompatibleMedia, is_capability, 
 from dubbo.rpc.invocation import Invocation, Invoker
 from dubbo.url import URL
 
-from ..base import BaseCluster
 from .base import Router, published
+
+# Sequences of providers a router remembers the narrowing of.
+_MAX_FILTERED = 128
 
 
 class MediaRouter(Router):
-    """Use provider capabilities, never options merged into a consumer URL."""
+    """Keeps the providers that publish the content type of the call, read from what each published.
 
-    def __init__(self, url: URL, *, direct: bool = False, nested: bool = False) -> None:
+    It routes the providers of one registry, or those a reference names by
+    URL. ``direct`` takes a provider that publishes no capability as
+    serving any content type, as one the reference names by URL.
+
+    Raises:
+        IncompatibleMedia: From ``route``, when no provider serves the
+            content type of the call.
+    """
+
+    def __init__(self, url: URL, *, direct: bool = False) -> None:
         self._default = url.get_parameter(TRI_CONTENT_TYPE_KEY, media_type, None)
         self._methods = url.get_method_parameters(TRI_CONTENT_TYPE_KEY, media_type)
         self._h1 = url.parameters.get(TRI_HTTP_VERSION_KEY) == "1.1"
         self._direct = direct
-        self._nested = nested
-        self._filtered: dict[tuple[str, str | None, int], tuple[Sequence[Invoker], Sequence[Invoker]]] = {}
+        # What each sequence of providers narrows to for a method and content type, None when none serves it.
+        self._filtered: dict[tuple[str, str | None, int], tuple[Sequence[Invoker], Sequence[Invoker] | None]] = {}
         self._declared: set[int] = set()
 
     def notify(self, invokers: Sequence[Invoker]) -> None:
@@ -53,46 +64,39 @@ class MediaRouter(Router):
             raise IncompatibleMedia(Status.INVALID_ARGUMENT, "HTTP/1.1 requires a unary HTTP content type")
         if not invokers or (request is None and not self._declared):
             return invokers
+
+        # 1. The same providers, method and content type narrow as before.
         key = (name, request, id(invokers))
         cached = self._filtered.get(key)
-        if cached is not None and cached[0] is invokers:
-            return cached[1]
-        kept = []
-        incompatible = False
-        for candidate in invokers:
-            # A child directory can change while the set of registries stays the same.
-            if self._nested and isinstance(candidate, BaseCluster):
-                try:
-                    if candidate.directory.candidates(invocation):
-                        kept.append(candidate)
-                except IncompatibleMedia:
-                    incompatible = True
-                continue
-            url = candidate.url
-            if url.protocol != "tri" or (id(candidate) not in self._declared and request is None):
-                if request is None:
-                    kept.append(candidate)
-                else:
-                    incompatible = True
-                continue
-            expected = request or (JSON if url.parameters.get(SERIALIZATION_KEY) == "json" else PROTO)
-            if supports(published(candidate).parameters, name, expected, self._h1, direct=self._direct):
-                kept.append(candidate)
-            else:
-                incompatible = True
-        if not kept and incompatible:
+        if cached is None or cached[0] is not invokers:
+            # 2. Otherwise each provider is asked once, and the answer kept.
+            if len(self._filtered) >= _MAX_FILTERED:
+                self._filtered.clear()
+            cached = self._filtered[key] = (invokers, self._compatible(invokers, name, request))
+        if cached[1] is None:
             raise IncompatibleMedia(
                 Status.FAILED_PRECONDITION, f"no compatible Triple content type for {invocation.interface}.{name}"
             )
-        result = invokers if len(kept) == len(invokers) else tuple(kept)
-        if len(self._filtered) >= 128:
-            self._filtered.clear()
-        if not self._nested:
-            self._filtered[key] = (invokers, result)
-        return result
+        return cached[1]
 
     async def __aenter__(self) -> Self:
         return self
 
     async def aclose(self) -> None:
         self._filtered.clear()
+
+    def _compatible(self, invokers: Sequence[Invoker], method: str, request: str | None) -> Sequence[Invoker] | None:
+        """Return those of ``invokers`` that serve ``request``, ``invokers`` itself when all do and None when none does."""
+        kept = []
+        for candidate in invokers:
+            url = candidate.url
+            if url.protocol != "tri" or (id(candidate) not in self._declared and request is None):
+                if request is None:
+                    kept.append(candidate)
+            else:
+                expected = request or (JSON if url.parameters.get(SERIALIZATION_KEY) == "json" else PROTO)
+                if supports(published(candidate).parameters, method, expected, self._h1, direct=self._direct):
+                    kept.append(candidate)
+        if not kept:
+            return None
+        return invokers if len(kept) == len(invokers) else tuple(kept)

@@ -260,6 +260,8 @@ class _Store:
         self.failure = None
         # Writes by others that land between a read and the write after it.
         self.conflicts = 0
+        # Reads that Nacos declines while others write, which the SDK answers from an empty local cache.
+        self.declined = 0
 
     async def start(self):
         await anyio.sleep(0)
@@ -285,6 +287,9 @@ class _Store:
         await anyio.sleep(0)
         if self.failure is not None:
             raise self.failure
+        if self.declined:
+            self.declined -= 1
+            return ("", "")
         return self.content
 
     async def publish_config(self, param):
@@ -404,10 +409,11 @@ async def test_sdk_does_not_write_content_that_an_update_leaves_as_it_was(store)
     assert service.published == []
 
 
-async def test_sdk_tries_a_conflicting_update_again_for_ten_seconds_then_fails(store):
+@pytest.mark.parametrize("conflict", ["conflicts", "declined"], ids=["write", "read"])
+async def test_sdk_tries_a_conflicting_update_again_for_ten_seconds_then_fails(store, conflict):
     async with SdkNacosConfigClient(URL.parse("nacos://n")) as client:
         [service] = store
-        service.conflicts = 1000
+        setattr(service, conflict, 1000)
         started = anyio.current_time()
 
         with pytest.raises(NacosError, match="cannot write d: it kept changing"):
@@ -465,6 +471,17 @@ async def test_sdk_writes_an_update_that_a_conflict_delayed_on_the_content_it_fo
         await client.update("d", "g", lambda content: f"{content}!")
 
     assert service.content == "a+++!"
+
+
+async def test_sdk_writes_an_update_whose_reads_nacos_declined_while_others_wrote_on_the_content_it_reads_next(store):
+    async with SdkNacosConfigClient(URL.parse("nacos://n")) as client:
+        [service] = store
+        service.content = "a"
+        service.declined = 2
+
+        await client.update("d", "g", lambda content: f"{content}!")
+
+    assert service.published == [("a!", hashlib.md5(b"a").hexdigest())]
 
 
 @pytest.mark.parametrize(

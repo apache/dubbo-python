@@ -25,11 +25,11 @@ from typing import TypeVar
 
 import anyio
 
-from dubbo.constants import EMPTY_PROTECTION_TIMEOUT_KEY, ENABLE_EMPTY_PROTECTION_KEY
+from dubbo.constants import ENABLE_EMPTY_PROTECTION_KEY
 from dubbo.url import URL
 from dubbo.utils import Latest, create_background_task_group, follow
 from dubbo.utils.cache import Snapshot
-from dubbo.utils.converters import boolean, positive_milliseconds
+from dubbo.utils.converters import boolean
 from dubbo.utils.json import dump_json, load_json
 
 from .retry import deferred
@@ -39,6 +39,9 @@ __all__ = ["cached", "protected"]
 _logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
+# Seconds the providers known last outlive an empty notification.
+_EMPTY_PROTECTION_GRACE = 30.0
+
 
 @asynccontextmanager
 async def protected(registry: URL, source: AsyncIterator[list[T]]) -> AsyncGenerator[AsyncIterator[list[T]]]:
@@ -47,7 +50,6 @@ async def protected(registry: URL, source: AsyncIterator[list[T]]) -> AsyncGener
         yield source
         return
 
-    grace = registry.get_parameter(EMPTY_PROTECTION_TIMEOUT_KEY, positive_milliseconds, 30.0)
     latest: Latest[list[T]] = Latest()
     holding = False
     pending: anyio.CancelScope | None = None
@@ -55,7 +57,7 @@ async def protected(registry: URL, source: AsyncIterator[list[T]]) -> AsyncGener
     async def expire(scope: anyio.CancelScope) -> None:
         nonlocal holding, pending
         with scope:
-            await anyio.sleep(grace)
+            await anyio.sleep(_EMPTY_PROTECTION_GRACE)
             holding, pending = False, None
             latest.publish([])
 
@@ -90,37 +92,44 @@ async def protected(registry: URL, source: AsyncIterator[list[T]]) -> AsyncGener
 async def cached(
     snapshot: Snapshot, subscribe: Callable[[], AbstractAsyncContextManager[AsyncIterator[list[URL]]]]
 ) -> AsyncGenerator[AsyncIterator[list[URL]]]:
-    """Use a local snapshot only during an optional center's initial outage, until a live answer or expiry."""
+    """Yield what ``subscribe`` notifies, and until its first notification what ``snapshot`` holds of an earlier run.
+
+    While an optional center cannot be reached at the start, the providers
+    of the snapshot stand in for its answer, until it answers. Each notification
+    replaces the snapshot behind the reference, the latest when several
+    wait; providers whose URLs carry a credential or a token are left out
+    of the file.
+    """
     latest: Latest[list[URL]] = Latest()
+    saving: Latest[list[URL]] = Latest()
     live = False
 
     async def receive(urls: list[URL]) -> None:
         nonlocal live
         live = True
-        # Do not persist credentials or turn a masked token into a callable address.
-        public = [str(url) for url in urls if not url.userinfo and str(url) == url.render_as_string(hide_secrets=False)]
-        await snapshot.write(dump_json(public) if public else None)
-        # A caller may close as soon as it receives an empty list. Invalidate the cache first.
         latest.publish(urls)
+        saving.publish(urls)
 
-    async def expire(remaining: float) -> None:
-        await anyio.sleep(remaining)
-        if not live:
-            latest.publish([])
+    async def save() -> None:
+        async for urls in saving:
+            # Do not persist credentials or turn a masked token into a callable address.
+            public = [
+                str(url) for url in urls if not url.userinfo and str(url) == url.render_as_string(hide_secrets=False)
+            ]
+            await snapshot.write(dump_json(public) if public else None)
 
     async with create_background_task_group() as tasks:
+        tasks.start_soon(save)
         await tasks.start(partial(follow, retry_first=deferred), subscribe, receive, "registry snapshots")
         if not live:
-            entry = await snapshot.read()
-            if entry is not None and not live:
-                text, remaining = entry
+            text = await snapshot.read()
+            if text is not None and not live:
                 try:
                     urls = [URL.parse(item) for item in load_json(text)]
                 except (TypeError, AttributeError, ValueError):
                     _logger.warning("Ignoring invalid registry snapshot in %s", snapshot.path)
                 else:
                     latest.publish(urls)
-                    tasks.start_soon(expire, remaining)
             if not live and latest.empty:
                 latest.publish([])
         try:

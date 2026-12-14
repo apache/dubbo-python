@@ -26,6 +26,7 @@ from multidict import MultiDict, MultiDictProxy
 from dubbo.constants import (
     DUBBO_VERSION_KEY,
     FORCE_TAG_KEY,
+    GENERIC_KEY,
     GROUP_KEY,
     INTERFACE_KEY,
     PATH_KEY,
@@ -75,7 +76,7 @@ class OutgoingCall:
 # HTTP fields of one connection or request, and credentials.
 _NOT_INHERITED = frozenset({
     PATH_KEY, INTERFACE_KEY, GROUP_KEY, VERSION_KEY, DUBBO_VERSION_KEY, TOKEN_KEY, TIMEOUT_KEY, "_to", "async",
-    TAG_KEY, FORCE_TAG_KEY, "signature", "ak", "timestamp", "consumer",
+    TAG_KEY, FORCE_TAG_KEY, GENERIC_KEY, "signature", "ak", "timestamp", "consumer",
     "accept", "accept-charset", "accept-datetime", "accept-encoding", "accept-language",
     "access-control-request-headers", "access-control-request-method", "authorization", "cache-control",
     "connection", "content-length", "content-md5", "content-type", "cookie", "date", "dnt", "expect", "forwarded",

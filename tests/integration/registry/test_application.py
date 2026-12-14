@@ -35,6 +35,7 @@ from dubbo.config import (
     ApplicationConfig,
     ConfigError,
     ConsumerConfig,
+    DubboProtocolConfig,
     MetadataReportConfig,
     MetadataType,
     MethodConfig,
@@ -48,7 +49,7 @@ from dubbo.config import (
     TripleConfig,
 )
 from dubbo.constants import DEFAULT_ROUTERS
-from dubbo.extension import ApplicationScope, ExtensionError, extensions
+from dubbo.extension import ApplicationScope, ExtensionError
 from dubbo.metadata.report.zookeeper import ZookeeperMetadataReport
 from dubbo.metadata.service.server import MetadataStore
 from dubbo.protocol.dubbo.client import DubboClient
@@ -58,53 +59,11 @@ from dubbo.protocol.triple.invoker import TripleInvoker
 from dubbo.registry.zookeeper import ZookeeperInstanceRegistry
 from dubbo.registry.zookeeper.interface import ZookeeperInterfaceRegistry, _parse_full_string
 from dubbo.transport.http.h2.aio import AioH2Client
-from dubbo.transport.tls import CertificateProvider
 from dubbo.url import APPLICATION_SCOPE, URL
 
 pytestmark = pytest.mark.anyio
 # The routers of references that consumer_updates follows.
 _UPDATES = (*DEFAULT_ROUTERS, "updates")
-
-
-@pytest.mark.parametrize("mode", [RegistryMode.INTERFACE, RegistryMode.INSTANCE, RegistryMode.ALL])
-async def test_delayed_export_joins_an_existing_instance_and_leaves_with_it(
-    registry_address, greeter_contract, greeter_impl_type, echo_impl_type, echo_contract, provider, consumer, mode
-):
-    settings = ProviderConfig(delay=0.3, services={"test.registry.Echo": ServiceConfig(delay=0)})
-    app = provider(registry_address, mode, settings=settings)
-    app.export(greeter_impl_type())
-    app.export(echo_impl_type())
-    caller = consumer(registry_address, mode)
-    greeter = caller.refer(greeter_contract)
-    echo = caller.refer(echo_contract)
-    message = StringValue(value="one")
-    async with app:
-        assert "test.registry.Greeter" not in {url.path for url in app.exported_urls}
-        assert "test.registry.Echo" in {url.path for url in app.exported_urls}
-        async with caller:
-            assert await greeter.greet(message) == StringValue(value="a: hello one")
-            assert await echo.echo(message) == message
-            # A call may arrive via the first registration while the second is still publishing.
-            # The exported URL snapshot follows the last registration.
-            with anyio.fail_after(5):
-                while "test.registry.Greeter" not in {url.path for url in app.exported_urls}:
-                    await anyio.sleep(0.01)
-            assert len({url.port for url in app.exported_urls}) == 1
-
-
-async def test_stopping_before_a_delayed_export_does_not_open_a_listener(greeter_impl_type):
-    [port] = _free_ports(1)
-    protocols = {"tri": ProtocolConfig(host="127.0.0.1", port=port)}
-    app = Dubbo(protocols=protocols, provider=ProviderConfig(delay=60), env_prefix=None)
-    app.export(greeter_impl_type())
-    async with app:
-        assert not app.exported_urls
-        with pytest.raises(OSError, match="connect"):
-            await anyio.connect_tcp("127.0.0.1", port)
-    again = Dubbo(protocols=protocols, env_prefix=None)
-    again.export(greeter_impl_type())
-    async with again:
-        assert again.exported_urls[0].port == port
 
 
 @pytest.mark.parametrize("init", [True, False])
@@ -287,7 +246,6 @@ async def test_an_optional_registry_recovers_publication_subscription_and_consum
         assert await registry.children(root + "/providers") == []
 
 
-@pytest.mark.real_clock
 async def test_a_reference_uses_cached_urls_only_until_the_optional_registry_answers(
     registry_address,
     registry_config,
@@ -340,7 +298,7 @@ async def test_a_reference_uses_cached_urls_only_until_the_optional_registry_ans
 
 
 async def test_the_metadata_center_has_its_own_startup_check_and_retries_before_publishing(
-    registry_address, monkeypatch, greeter_impl_type, provider, zk
+    registry_address, monkeypatch, greeter_impl_type, provider, zk, on_time
 ):
     original = ZookeeperMetadataReport.register_service_app_mapping
     attempts = []
@@ -372,7 +330,7 @@ async def test_the_metadata_center_has_its_own_startup_check_and_retries_before_
             with anyio.fail_after(5):
                 while not await registry.children(root + "/greeter-app"):
                     await anyio.sleep(0.01)
-            assert times[-1] - times[-2] >= 0.1
+            on_time(times[-1] - times[-2], 0.1)
             assert attempts == [("test.registry.Greeter", "greeter-app")] * 3
             assert await registry.get(root + "/mapping/test.registry.Greeter") == b"greeter-app"
         assert not await registry.children(root + "/greeter-app")
@@ -545,7 +503,7 @@ async def test_providers_leave_the_registry_when_they_stop(
 
 
 async def test_a_stopping_provider_announces_it_then_waits_after_leaving_the_registry(
-    registry_address, monkeypatch, greeter_impl_type, provider
+    registry_address, monkeypatch, greeter_impl_type, provider, on_time
 ):
     events = []
     announce, register, unexport = (
@@ -579,8 +537,7 @@ async def test_a_stopping_provider_announces_it_then_waits_after_leaving_the_reg
             pass
 
     assert [name for name, _ in events] == ["announce", "unregister", "unexport"]
-    # To the nanosecond: exactly the wait on the virtual clock, at least it against a real ZooKeeper.
-    assert round(events[2][1] - events[1][1], 9) >= 0.05
+    on_time(events[2][1] - events[1][1], 0.05)
 
 
 @pytest.mark.parametrize(
@@ -734,8 +691,6 @@ async def test_a_call_running_when_its_provider_stops_still_completes(
     assert results == [StringValue(value="held hold")]
 
 
-# Windows refuses the connection after its own retries, in real time.
-@pytest.mark.real_clock
 async def test_a_cancelled_application_still_stops_serving_and_leaves_the_registry(
     registry_address, greeter_impl_type, provider, zk
 ):
@@ -1268,6 +1223,7 @@ async def test_lazy_and_eager_connections_are_separate(protocol, client_type, mo
             assert len(attempts) == 2
 
 
+@pytest.mark.memory_network
 async def test_a_failed_deferred_check_can_be_retried_after_the_provider_starts():
     [port] = _free_ports(1)
     caller = Dubbo(
@@ -1277,10 +1233,14 @@ async def test_a_failed_deferred_check_can_be_retried_after_the_provider_starts(
     app = Dubbo(protocols={"tri": ProtocolConfig(host="127.0.0.1", port=port)}, env_prefix=None)
     app.export(_HelloImpl(), config=ServiceConfig(serialization="hessian2"))
     async with caller:
+        started = anyio.current_time()
         with pytest.raises(RpcError, match="no provider"):
             await service.hello("absent")
+        assert anyio.current_time() - started == pytest.approx(0.2)
         async with app:
+            started = anyio.current_time()
             assert await service.hello("again") == "hello again"
+            assert anyio.current_time() - started < 0.2
 
 
 @pytest.mark.parametrize("tls", [False, True])
@@ -1998,6 +1958,7 @@ async def test_an_instance_publishes_the_advertised_port_of_its_protocol_over_th
     assert json.loads(metadata["dubbo.metadata-service.url-params"])["port"] == "30051"
 
 
+@pytest.mark.memory_network
 @pytest.mark.parametrize("protocol", ["tri", "dubbo"])
 async def test_shared_tcp_connection_limit_counts_both_protocols_and_releases_on_disconnect(protocol):
     settings = ProtocolConfig(host="127.0.0.1", port=0, ext_protocol="dubbo", accepts=1)
@@ -2184,7 +2145,10 @@ async def test_service_payload_isolated_by_group_on_one_dubbo_listener():
             seen.append(name)
             return "x" * 2048 if name == "long" else name
 
-    app = Dubbo(protocols={"dubbo": ProtocolConfig(host="127.0.0.1", port=0, payload=4096)}, env_prefix=None)
+    app = Dubbo(
+        protocols={"dubbo": ProtocolConfig(host="127.0.0.1", port=0, dubbo=DubboProtocolConfig(payload=4096))},
+        env_prefix=None,
+    )
     app.export(Greeter(), name="small", config=ServiceConfig(group="small", payload=512))
     app.export(Greeter(), name="large", config=ServiceConfig(group="large", payload=3072))
     async with app:
@@ -2239,76 +2203,6 @@ async def test_mergeable_cluster_calls_groups_sharing_a_provider_address(
         )
         async with caller:
             assert sorted(await catalog.search("book")) == ["a book", "b book"]
-
-
-@pytest.mark.parametrize("protocol", ["tri", "dubbo"])
-async def test_workload_certificate_provider_spans_the_application_lifetime(protocol, isolated_extensions, tmp_path):
-    events = []
-    certificates = Path(__file__).resolve().parents[2] / "certificates"
-    cert = certificates / "localhost-cert.pem"
-    key = certificates / "localhost-key.pem"
-    token = tmp_path / "workload.jwt"
-    token.write_text("test-only")
-
-    class Workload:
-        @asynccontextmanager
-        async def open(self, config):
-            assert (config.ca_address, config.env_type) == ("ca.test:8443", "test")
-            assert Path(config.oidc_token_path).read_text() == "test-only"
-            events.append("issued")
-            try:
-                yield TLSConfig(certfile=cert, keyfile=key, cafile=config.ca_cert_path, server_hostname="localhost")
-            finally:
-                events.append("released")
-
-    extensions.register(CertificateProvider, "workload", Workload)
-    tls = TLSConfig(
-        cert_provider="workload",
-        ca_address="ca.test:8443",
-        env_type="test",
-        oidc_token_path=token,
-        ca_cert_path=cert,
-    )
-    [port] = _free_ports(1)
-    app = Dubbo(
-        protocols={protocol: ProtocolConfig(host="127.0.0.1", port=port, serialization="hessian2")},
-        tls=tls,
-        env_prefix=None,
-    )
-    app.export(_HelloImpl())
-    hello = app.refer(_Hello, url=f"{protocol}://127.0.0.1:{port}", config=ReferenceConfig(serialization="hessian2"))
-    async with app:
-        assert await hello.hello("secure") == "hello secure"
-        assert events == ["issued"]
-        [url] = app.exported_urls
-        assert url.parameters["ssl-enabled"] == "true"
-        for text in (str(url), repr(tls)):
-            assert "ca.test" not in text
-            assert "workload.jwt" not in text
-    assert events == ["issued", "released"]
-
-
-async def test_workload_certificate_provider_errors_never_downgrade_to_plaintext(isolated_extensions):
-    events = []
-
-    class Empty:
-        @asynccontextmanager
-        async def open(self, config):
-            try:
-                yield TLSConfig()
-            finally:
-                events.append("released")
-
-    with pytest.raises(ValueError, match="require a cert_provider"):
-        TLSConfig(ca_address="ca.test:8443")
-    extensions.register(CertificateProvider, "empty", Empty)
-    for name in ("missing", "empty"):
-        app = Dubbo(tls=TLSConfig(cert_provider=name), env_prefix=None)
-        app.export(_HelloImpl())
-        with pytest.raises(ConfigError, match="certificate provider"):
-            await app.__aenter__()
-        assert not app.running
-    assert events == ["released"]
 
 
 @pytest.mark.parametrize("mode", [RegistryMode.INTERFACE, RegistryMode.INSTANCE, RegistryMode.ALL])

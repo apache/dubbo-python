@@ -262,7 +262,6 @@ async def test_integer_overflow_stops_a_wrapped_call_before_dispatch_or_before_r
         assert impl.calls == ["int", "long"]
 
 
-@pytest.mark.real_clock
 async def test_the_selected_overload_rejects_out_of_range_wire_values_before_dispatch(hessian2):
     impl = Picker()
     provider = dubbo.Dubbo(
@@ -282,7 +281,6 @@ async def test_the_selected_overload_rejects_out_of_range_wire_values_before_dis
     assert impl.calls == []
 
 
-@pytest.mark.real_clock
 async def test_an_omitted_wrapper_signature_never_uses_values_to_break_a_tie(hessian2):
     impl = Picker()
     provider = dubbo.Dubbo(

@@ -344,14 +344,14 @@ async def test_a_match_on_the_consumer_address_takes_in_no_url_for_a_reference_w
 
 
 @pytest.mark.parametrize("side", ["consumer", "provider"])
-async def test_overrides_cannot_change_local_authentication_or_merge_policy(side, config_store):
+async def test_overrides_cannot_change_local_authentication(side, config_store):
     config_store.put(
         "web.configurators",
         "scope: application\nkey: web\nconfigs:\n"
         f"  - side: {side}\n"
-        "    parameters: {timeout: 500, auth: false, authenticator: basic, url-merge-processor: remote}\n",
+        "    parameters: {timeout: 500, auth: false, authenticator: basic}\n",
     )
-    original = A.update_parameters({"auth": "true", "authenticator": "accesskey", "url-merge-processor": "local"})
+    original = A.update_parameters({"auth": "true", "authenticator": "accesskey"})
     async with _reference() as url, Overrides(url, side) as overrides:
         [changed] = overrides.configure([original])
     assert changed == original.update_parameters({"timeout": "500"})

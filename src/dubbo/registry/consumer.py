@@ -57,7 +57,6 @@ from dubbo.constants import (
     TRI_CONTENT_TYPES_KEY,
     TRI_HTTP1_PORT_KEY,
     TRI_HTTP_VERSION_KEY,
-    URL_MERGE_PROCESSOR_KEY,
     VERSION_KEY,
 )
 from dubbo.extension import extensions
@@ -68,7 +67,7 @@ from dubbo.url import CONFIG_CENTER_URL, PROVIDER_URL, URL
 from dubbo.utils import Latest, backoff, create_background_task_group
 from dubbo.utils.converters import comma_separated, is_true
 
-from .base import RegistryMode, URLMergeProcessor, get_interface_registry, registry_mode
+from .base import RegistryMode, get_interface_registry, registry_mode
 from .registration import published_parameters, registered_parameters, registers, simplified
 from .retry import Deferred, check_center
 
@@ -125,13 +124,6 @@ class Consumer:
     parameters: Mapping[str, str]
     attributes: Mapping[str, object] = attrs.field(factory=dict)
     java_interface: str | None = None
-
-    _processor: URLMergeProcessor | None = attrs.field(default=None, init=False, eq=False, repr=False)
-
-    def __attrs_post_init__(self) -> None:
-        name = self.parameters.get(URL_MERGE_PROCESSOR_KEY, "default")
-        if name != "default":
-            object.__setattr__(self, "_processor", extensions.get(URLMergeProcessor, name)())
 
     def accepts_protocol(self, protocol: str) -> bool:
         """Return whether the reference allows a direct or discovered provider of this protocol."""
@@ -231,21 +223,9 @@ class Consumer:
     def _call_url(self, provider: URL, parameters: dict[str, str], *, named_by_provider: bool) -> URL:
         """Return the URL to call ``provider`` with, from the provider's ``parameters``, as `prepare` and `direct` tell."""
         offered = provider.parameters
-        local = {key: value for key, value in self.parameters.items() if key != TAG_KEY}
-        # Only the local reference selects an extension. The endpoint and
-        # its identity still come from the selected provider.
-        if self._processor is None:
-            parameters |= local
-        else:
-            parameters = dict(self._processor.merge(parameters, local))
-            for key in _PROVIDER_FIRST:
-                if key not in offered:
-                    parameters.pop(key, None)
-            if not named_by_provider:
-                for key in (GROUP_KEY, VERSION_KEY):
-                    if key in self.parameters:
-                        parameters[key] = self.parameters[key]
-        for key in (AUTH_KEY, AUTHENTICATOR_KEY, URL_MERGE_PROCESSOR_KEY):
+        parameters |= {key: value for key, value in self.parameters.items() if key != TAG_KEY}
+        # Authentication is that of the reference alone.
+        for key in (AUTH_KEY, AUTHENTICATOR_KEY):
             parameters.pop(key, None)
             if key in self.parameters:
                 parameters[key] = self.parameters[key]

@@ -21,6 +21,7 @@ import enum
 import functools
 import logging
 from collections.abc import Mapping
+from contextlib import suppress
 from typing import Any
 
 import attrs
@@ -28,7 +29,7 @@ from multidict import MultiDict
 
 from dubbo.constants import DUBBO_VERSION
 from dubbo.exceptions import RemoteError, RpcError, Status
-from dubbo.protocol.java import method_descriptor
+from dubbo.protocol.java import integer_check, java_type_name, method_descriptor
 from dubbo.rpc.definition import Method
 from dubbo.serialization import JavaSerialization, Reader
 from dubbo.utils.converters import to_text
@@ -212,10 +213,16 @@ class DubboMessages:
         self._responses = responses
         self._prefix = (DUBBO_VERSION, interface, version or _NO_VERSION, method.name, self.descriptor)
         self._request = serialization.codec((str, str, str, str, str, *self.parameter_types, _ATTACHMENTS))
+        java_types = [java_type_name(serialization, annotation) for annotation in self.parameter_types]
+        self._check_arguments = integer_check(java_types, method=method.name)
         # A method that returns nothing answers with a null response.
         self._response_type = method.response
         self._null_error: str | None = None
+        self._check_value = None
         if method.response is not None:
+            # A response needs no Java type, and one that has none has no range.
+            with suppress(TypeError):
+                self._check_value = integer_check((java_type_name(serialization, method.response),))
             self._value = serialization.codec((int, method.response))
             self._value_attached = serialization.codec((int, method.response, _ATTACHMENTS))
             if not _decodes_null(serialization, method.response):
@@ -223,6 +230,15 @@ class DubboMessages:
                 self._null_error = f"the provider returned null, which {name} does not allow; declare {name} | None"
 
     def encode_request(self, arguments: tuple[Any, ...], attachments: Mapping[str, Any]) -> bytes:
+        """Return the body of a request with ``arguments``.
+
+        Raises:
+            TypeError: The serialization cannot carry an argument.
+            ValueError: An integer is out of the range of the Java type of
+                its parameter.
+        """
+        if self._check_arguments is not None:
+            self._check_arguments(arguments, ValueError)
         return self._request.encode((*self._prefix, *arguments, attachments))
 
     def read_arguments(self, reader: Reader) -> tuple[tuple[Any, ...], dict[str, Any]]:
@@ -230,15 +246,20 @@ class DubboMessages:
 
         Raises:
             ValueError: The rest of the request holds no arguments of the
-                parameter types and attachments.
+                parameter types and attachments, or an integer out of the
+                range of the Java type of its parameter.
         """
         arguments = tuple(reader.load(annotation) for annotation in self.parameter_types)
+        if self._check_arguments is not None:
+            self._check_arguments(arguments, ValueError)
         return arguments, reader.load(_ATTACHMENTS)
 
     def encode_value(self, value: Any, attachments: Mapping[str, Any] | None) -> bytes:
         """Return the body of a response with ``value``, ending with ``attachments`` unless they are ``None``."""
         if value is None or self._response_type is None:
             return self._responses.encode_null(attachments)
+        if self._check_value is not None:
+            self._check_value((value,), TypeError)
         if attachments is None:
             return self._value.encode((_VALUE, value))
         return self._value_attached.encode((_VALUE + _WITH_ATTACHMENTS, value, attachments))
@@ -254,6 +275,8 @@ class DubboMessages:
         response = self._responses.decode_response(data, Any if self._response_type is None else self._response_type)
         if response.value is None and response.exception is None and self._null_error is not None:
             raise ValueError(self._null_error)
+        if self._check_value is not None:
+            self._check_value((response.value,), ValueError)
         return response
 
 

@@ -30,6 +30,7 @@ import pytest
 from anyio.streams.buffered import BufferedByteReceiveStream
 
 import dubbo
+import dubbo.utils.async_ as async_module
 from dubbo import RpcError, Status
 from dubbo.exceptions import RemoteError
 from dubbo.protocol.dubbo import DubboProtocol
@@ -284,8 +285,10 @@ async def test_closing_aborts_a_connection_whose_peer_stops_reading(
 
 
 async def test_a_cancelled_close_aborts_a_connection_whose_peer_stops_reading_at_once(
-    protocol: DubboProtocol, export, implementation_type, user_type, address_type, frame
+    protocol: DubboProtocol, export, implementation_type, user_type, address_type, frame, on_time, monkeypatch
 ) -> None:
+    # A graceful close waits this long for the peer to read the response.
+    monkeypatch.setattr(async_module, "_CLOSE_GRACE", 5)
     answered = anyio.Event()
 
     class Answering(implementation_type):
@@ -308,8 +311,7 @@ async def test_a_cancelled_close_aborts_a_connection_whose_peer_stops_reading_at
             scope.cancel()
             await protocol.aclose()
 
-    # A graceful close would wait a second for the peer to read the response.
-    assert anyio.current_time() == started
+    on_time(anyio.current_time() - started, 0)
 
 
 async def test_a_call_waiting_to_write_its_answer_leaves_its_room_to_another(
@@ -354,7 +356,7 @@ async def test_a_call_waiting_to_write_its_answer_leaves_its_room_to_another(
 
 
 async def test_a_call_cancelled_as_its_service_stops_is_answered_at_once_for_its_caller_to_retry(
-    protocol: DubboProtocol, impl, export, frame
+    protocol: DubboProtocol, impl, export, frame, on_time
 ) -> None:
     exporter = await export(protocol, impl, "?shutwait=100")
     body = hessian2.dumps_many(("2.0.2", "com.example.UserService", "0.0.0", "sleep", "", {}))
@@ -373,7 +375,7 @@ async def test_a_call_cancelled_as_its_service_stops_is_answered_at_once_for_its
     # CHANNEL_INACTIVE, which a consumer takes as a provider gone before it answered.
     assert (status, request_id, impl.cancelled.is_set()) == (35, 5, True)
     assert hessian2.loads(message) == "the provider stopped serving the call"
-    assert answered - started == pytest.approx(0.1)
+    on_time(answered - started, 0.1)
 
 
 async def test_a_oneway_request_runs_without_sending_a_response(protocol, impl, export, frame):

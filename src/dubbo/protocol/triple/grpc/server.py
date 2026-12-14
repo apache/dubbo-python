@@ -94,7 +94,8 @@ async def serve(
         )
     response_compressor = _response_compressor(fields, settings)
     response_headers = _response_headers(
-        media_header(route.media) if route.media else content_type(route.subtype.decode()),
+        route.media,
+        route.subtype,
         settings.compressors.accept_encoding,
         settings.encoding if response_compressor is not None else None,
     )
@@ -152,9 +153,7 @@ def _accept(
     Raises:
         _Rejected: The request is not one the routes can serve.
     """
-    subtype = content_subtype(fields.get(HttpHeader.CONTENT_TYPE))
-    raw = fields.get(HttpHeader.CONTENT_TYPE, b"").decode("latin1")
-    media = parse_media(raw)
+    subtype, media = _request_format(fields.get(HttpHeader.CONTENT_TYPE))
     if subtype is None and media not in WRAPPERS:
         error = RpcError(
             Status.INVALID_ARGUMENT, f"invalid gRPC request content-type {quoted(fields.get(HttpHeader.CONTENT_TYPE))}"
@@ -224,12 +223,21 @@ def _response_compressor(fields: Mapping[bytes, bytes], settings: TripleSettings
     return settings.compressor if settings.encoding in (name.strip() for name in accepted) else None
 
 
+@functools.lru_cache(maxsize=128)
+def _request_format(value: bytes | None) -> tuple[bytes | None, str | None]:
+    """Return the gRPC subtype and the Triple content type that the content-type ``value`` of a request names.
+
+    The values that callers send are few, so the answers for the last of them are kept.
+    """
+    return content_subtype(value), parse_media((value or b"").decode("latin1"))
+
+
 @functools.cache
-def _response_headers(media: bytes, accept_encoding: bytes, encoding: bytes | None) -> Headers:
-    """Return the headers that start every response in the selected format."""
+def _response_headers(media: str | None, subtype: bytes, accept_encoding: bytes, encoding: bytes | None) -> Headers:
+    """Return the headers that start every response in the content type ``media``, else of the gRPC ``subtype``."""
     headers: Headers = (
         (HttpHeader.STATUS, HTTP_OK),
-        (HttpHeader.CONTENT_TYPE, media),
+        (HttpHeader.CONTENT_TYPE, media_header(media) if media else content_type(subtype.decode())),
         (GrpcHeader.ACCEPT_ENCODING, accept_encoding),
     )
     return headers if encoding is None else (*headers, (GrpcHeader.ENCODING, encoding))
@@ -252,8 +260,7 @@ class _Call:
         self._requests = MessageReader(stream, settings.max_message_size, compressor)
         self._response_headers = response_headers
         self._response_compressor = response_compressor
-        limits = (settings.max_send_message_size, settings.max_response_body_size)
-        self._max_response = min((limit for limit in limits if limit is not None), default=None)
+        self._max_response = settings.max_response_message_size
         self._headers_sent = False
 
     async def finish(self, error: RpcError | None, attachments: Mapping[str, str | bytes]) -> None:

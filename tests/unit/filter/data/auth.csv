@@ -1,0 +1,3 @@
+scheme,identity,secret,field,value
+basic,alice,你好,authorization,Basic YWxpY2U65L2g5aW9
+accesskey,sample,test-only,signature,fE/1X8zATR6erKDbpjGU2t4gPXuhxJ6t2kPLKmkzzk8=

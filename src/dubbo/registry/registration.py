@@ -44,7 +44,6 @@ from dubbo.constants import (
     IS_EXTRA_KEY,
     LAYER_KEY,
     LOADBALANCE_KEY,
-    LOCAL_PROTOCOL,
     METHODS_KEY,
     ORGANIZATION_KEY,
     OWNER_KEY,
@@ -163,7 +162,7 @@ def accepts_service(registry: URL, service: URL) -> bool:
     Positive names form an allowlist. Only when there are none do names
     starting with a minus sign exclude individual protocols.
     """
-    if service.protocol == LOCAL_PROTOCOL or not registers(registry) or not registers(service):
+    if not registers(registry) or not registers(service):
         return False
     protocols = comma_separated(registry.parameters.get(ACCEPTS_KEY, ""))
     allowed = {name for name in protocols if not name.startswith("-")}

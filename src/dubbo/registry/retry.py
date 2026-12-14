@@ -26,7 +26,6 @@ import anyio
 
 from dubbo.constants import CHECK_KEY, RETRY_PERIOD_KEY, RETRY_TIMES_KEY, TIMEOUT_KEY
 from dubbo.exceptions import DubboError
-from dubbo.filter.telemetry import center_failure
 from dubbo.transport.nacos import NacosError
 from dubbo.transport.zookeeper import ZookeeperError
 from dubbo.url import METADATA_REPORT_URL, URL
@@ -57,13 +56,12 @@ def report_url(registry: URL) -> URL:
 
 
 @contextmanager
-def check_center(center: URL, *, metadata: bool = False) -> Generator[None]:
+def check_center(center: URL) -> Generator[None]:
     """Mark a failed operation for recovery only if the center allows it."""
     required = center.get_parameter(CHECK_KEY, boolean, True)
     try:
         yield
     except _UNAVAILABLE as error:
-        center_failure(center, metadata=metadata)
         if required:
             raise
         raise Deferred(f"Cannot reach {center.protocol}://{center.address}") from error
@@ -82,11 +80,10 @@ async def retry_report(registry: URL, operation: Callable[[], Awaitable[T]]) -> 
         with anyio.fail_after(timeout):
             return await operation()
 
-    with check_center(report, metadata=True):
+    with check_center(report):
         for _ in range(retries):
             try:
                 return await attempt()
             except _UNAVAILABLE:
-                center_failure(report, metadata=True)
                 await anyio.sleep(period)
         return await attempt()

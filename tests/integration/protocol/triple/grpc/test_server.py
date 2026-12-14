@@ -33,9 +33,6 @@ from dubbo.url import URL
 
 pytestmark = pytest.mark.anyio
 
-# grpcio calls through threads of its own and keeps its deadlines on the real clock.
-_grpcio = pytest.mark.real_clock
-
 
 async def _raw(exporter: Exporter, headers: H2Headers, body: bytes | None = b"") -> dict[bytes, bytes]:
     url = URL(protocol="tri", host="127.0.0.1", port=exporter.url.port)
@@ -155,7 +152,6 @@ async def test_an_unsupported_encoding_is_answered_with_the_supported_ones(
     assert b"gzip" in response[b"grpc-accept-encoding"]
 
 
-@_grpcio
 async def test_a_rejected_call_reports_its_status_while_the_caller_still_sends(
     protocol: TripleProtocol, impl, export
 ) -> None:

@@ -23,7 +23,7 @@ import attrs
 import pytest
 
 from dubbo.extension import ApplicationScope, extensions
-from dubbo.registry import InterfaceRegistry, URLMergeProcessor
+from dubbo.registry import InterfaceRegistry
 from dubbo.registry.consumer import Consumer, register_consumer
 from dubbo.rpc.definition import Method, Service
 from dubbo.url import APPLICATION_SCOPE, CONFIG_CENTER_URL, PROVIDER_URL, URL
@@ -305,29 +305,6 @@ def test_a_call_names_the_group_and_version_of_the_provider_alone(offered, named
 
     assert url is not None
     assert {key: url.parameters[key] for key in ("group", "version") if key in url.parameters} == named
-
-
-@pytest.mark.parametrize("discovered", [True, False])
-def test_only_a_local_reference_selects_the_url_merge_processor(discovered, isolated_extensions):
-    class Shortest:
-        def merge(self, provider, reference):
-            timeout = min(int(source["timeout"]) for source in (provider, reference))
-            return {"timeout": str(timeout), "group": "wrong", "auth": "true", "dubbo.tag": "wrong"}
-
-    extensions.register(URLMergeProcessor, "shortest", Shortest)
-    provider = URL.parse("tri://h:1/test.Greeter?group=a&version=1&timeout=100&url-merge-processor=untrusted")
-    settings = {"timeout": "600"}
-    consumer = attrs.evolve(CONSUMER, parameters=settings)
-    url = consumer.prepare(provider) if discovered else consumer.direct(provider)
-    assert url.parameters["timeout"] == "600"
-    custom = attrs.evolve(CONSUMER, parameters={**settings, "url-merge-processor": "shortest"})
-    url = custom.prepare(provider) if discovered else custom.direct(provider)
-    assert url.parameters["timeout"] == "100"
-    assert url.parameters["group"] == "a"
-    assert url.parameters["version"] == "1"
-    assert "auth" not in url.parameters
-    assert "dubbo.tag" not in url.parameters
-    assert url.attributes[PROVIDER_URL] == provider
 
 
 @pytest.mark.parametrize(("version", "port"), [("1.1", 8081), ("2", 50051)])

@@ -23,8 +23,7 @@ from anyio.streams.buffered import BufferedByteReceiveStream
 from dubbo.transport.http.h2.aio import AioH2Client
 from dubbo.url import URL
 
-# The estimator times round trips with the real clock, over transfers whose pace is the host's.
-pytestmark = [pytest.mark.anyio, pytest.mark.real_clock]
+pytestmark = pytest.mark.anyio
 
 
 async def _download(parameters):

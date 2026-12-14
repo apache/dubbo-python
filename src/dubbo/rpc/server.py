@@ -68,8 +68,11 @@ class ServiceInvoker(Invoker):
         return cls(url=url, service=Service.from_implementation(implementation))
 
     async def invoke(self, invocation: Invocation) -> Result:
+        # A name that is a key itself has no overloads to tell apart.
+        name = invocation.method
+        key = name if name in self._calls else method_key(self.service, name, invocation.definition)
         try:
-            handler, count = self._calls[method_key(self.service, invocation.method, invocation.definition)]
+            handler, count = self._calls[key]
         except KeyError:
             error = RpcError(Status.UNIMPLEMENTED, f"{self.service.interface} has no method {invocation.method!r}")
             return Result(error=error)

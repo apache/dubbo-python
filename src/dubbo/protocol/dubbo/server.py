@@ -19,7 +19,7 @@ import asyncio
 import logging
 import math
 from functools import partial
-from typing import Any, Self
+from typing import Any, Self, cast
 
 import anyio
 import attrs
@@ -47,6 +47,7 @@ from dubbo.rpc.context import serving
 from dubbo.rpc.definition import Method, RpcType, Service
 from dubbo.rpc.invocation import Invocation, Invoke, Result
 from dubbo.serialization import JavaSerialization
+from dubbo.transport.http.h1.aio.server import first_bytes_timeouts
 from dubbo.transport.listener import SharedPort, abort_handshakes, create_listener, stop_listening
 from dubbo.transport.tls import get_ssl_context, ssl_handshake_timeout
 from dubbo.url import SERVICE_PAYLOAD, SHARED_PORT, URL
@@ -141,7 +142,9 @@ class DubboServer(Resource):
     200 when absent and any number for 0, is answered with
     ``SERVER_THREADPOOL_EXHAUSTED_ERROR``; a call that waits for its
     connection to take its response is not among them. Each service also serves the
-    `dubbo.protocol.generic.builtin_methods`, such as ``$echo``. The services
+    `dubbo.protocol.generic.builtin_methods`, such as ``$echo``. A request
+    that has not arrived whole ``request-header-timeout`` after its first
+    byte, 10 seconds when absent and never for 0, closes its connection. The services
     of one path and version in several groups may declare a method of one
     descriptor with other Python types only if they decode alike.
 
@@ -165,10 +168,11 @@ class DubboServer(Resource):
 
         self._host = url.host
         self._port = url.port or 0
-        shared = url.attributes.get(SHARED_PORT)
-        self._shared = shared if isinstance(shared, SharedPort) else None
+        self._shared = cast(SharedPort | None, url.attributes.get(SHARED_PORT))
         self.shutwait = url.get_parameter(SHUTWAIT_KEY, milliseconds, DEFAULT_SHUTWAIT)
         self._settings = ConnectionSettings.from_url(url)
+        # A request has as long to arrive as the head of an HTTP request on the same port.
+        _, self._header_timeout = first_bytes_timeouts(url)
         self._ssl_context = get_ssl_context(url, server=True)
         self._ssl_handshake_timeout = ssl_handshake_timeout(url)
         self._call_limit = _max_concurrent_calls(url)
@@ -232,10 +236,8 @@ class DubboServer(Resource):
             codec = DubboMessages(self._responses, interface, service.version, method)
             methods[method.name, codec.descriptor] = (method, codec, serve)
 
-        payload = service.invoker.url.attributes.get(SERVICE_PAYLOAD)
-        self._services[key] = _Exported(
-            service=service, methods=methods, payload=payload if isinstance(payload, int) else None
-        )
+        payload = cast(int | None, service.invoker.url.attributes.get(SERVICE_PAYLOAD))
+        self._services[key] = _Exported(service=service, methods=methods, payload=payload)
         self._index()
 
     def remove(self, service: ServedService) -> None:
@@ -335,8 +337,8 @@ class DubboServer(Resource):
             events=self._events,
             heartbeat=None,
             idle_timeout=self._settings.idle_timeout,
+            header_timeout=self._header_timeout,
             max_body=self._settings.max_body,
-            buffer_size=self._settings.buffer,
             pause_reading=True,
         )
 

@@ -182,7 +182,6 @@ class DubboClient(Resource):
             heartbeat=self._settings.heartbeat,
             idle_timeout=self._settings.idle_timeout,
             max_body=self._settings.max_body,
-            buffer_size=self._settings.buffer,
         )
 
     def _receive(
