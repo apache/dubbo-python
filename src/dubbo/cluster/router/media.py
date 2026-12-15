@@ -37,18 +37,21 @@ class MediaRouter(Router):
 
     It routes the providers of one registry, or those a reference names by
     URL. ``direct`` takes a provider that publishes no capability as
-    serving any content type, as one the reference names by URL.
+    serving any content type, as one the reference names by URL. In a
+    mixed directory, the invokers in ``registries`` route their own providers
+    after the outer cluster selects one of them.
 
     Raises:
         IncompatibleMedia: From ``route``, when no provider serves the
             content type of the call.
     """
 
-    def __init__(self, url: URL, *, direct: bool = False) -> None:
+    def __init__(self, url: URL, *, direct: bool = False, registries: Sequence[Invoker] = ()) -> None:
         self._default = url.get_parameter(TRI_CONTENT_TYPE_KEY, media_type, None)
         self._methods = url.get_method_parameters(TRI_CONTENT_TYPE_KEY, media_type)
         self._h1 = url.parameters.get(TRI_HTTP_VERSION_KEY) == "1.1"
         self._direct = direct
+        self._registries = {id(i) for i in registries}
         # What each sequence of providers narrows to for a method and content type, None when none serves it.
         self._filtered: dict[tuple[str, str | None, int], tuple[Sequence[Invoker], Sequence[Invoker] | None]] = {}
         self._declared: set[int] = set()
@@ -73,7 +76,10 @@ class MediaRouter(Router):
             if len(self._filtered) >= _MAX_FILTERED:
                 self._filtered.clear()
             cached = self._filtered[key] = (invokers, self._compatible(invokers, name, request))
-        if cached[1] is None:
+        # Registry availability can change without a new list of direct providers.
+        if cached[1] is None or (
+            self._registries and all(id(i) in self._registries and not i.available for i in cached[1])
+        ):
             raise IncompatibleMedia(
                 Status.FAILED_PRECONDITION, f"no compatible Triple content type for {invocation.interface}.{name}"
             )
@@ -89,6 +95,9 @@ class MediaRouter(Router):
         """Return those of ``invokers`` that serve ``request``, ``invokers`` itself when all do and None when none does."""
         kept = []
         for candidate in invokers:
+            if id(candidate) in self._registries:
+                kept.append(candidate)
+                continue
             url = candidate.url
             if url.protocol != "tri" or (id(candidate) not in self._declared and request is None):
                 if request is None:

@@ -85,7 +85,12 @@ class Snapshot:
             if not self.path.is_file():
                 return None
             with closing(sqlite3.connect(self.path, timeout=0.25)) as db:
-                row = db.execute("SELECT value FROM dubbo_snapshot WHERE key=?", (self.key,)).fetchone()
+                # Older releases store expiring rows in dubbo_snapshot. Never reinterpret those as permanent.
+                if not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dubbo_snapshot_v2'"
+                ).fetchone():
+                    return None
+                row = db.execute("SELECT value FROM dubbo_snapshot_v2 WHERE key=?", (self.key,)).fetchone()
             if row is not None and isinstance(row[0], str):
                 return row[0]
         except (OSError, sqlite3.Error, TypeError, ValueError):
@@ -97,17 +102,20 @@ class Snapshot:
             self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
             self.path.touch(mode=0o600, exist_ok=True)
             with closing(sqlite3.connect(self.path, timeout=0.25)) as db, db:
-                db.execute("CREATE TABLE IF NOT EXISTS dubbo_snapshot (key TEXT PRIMARY KEY, value TEXT, saved REAL)")
-                db.execute("DELETE FROM dubbo_snapshot WHERE key=?", (self.key,))
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS dubbo_snapshot_v2 (key TEXT PRIMARY KEY, value TEXT, saved REAL)"
+                )
+                db.execute("DELETE FROM dubbo_snapshot_v2 WHERE key=?", (self.key,))
                 if value is not None:
                     db.execute(
-                        "INSERT INTO dubbo_snapshot (key, value, saved) VALUES(?, ?, ?)", (self.key, value, time.time())
+                        "INSERT INTO dubbo_snapshot_v2 (key, value, saved) VALUES(?, ?, ?)",
+                        (self.key, value, time.time()),
                     )
                     # The snapshots of lookups made no more, such as of a revision an application has left, go
                     # once the file is full.
                     db.execute(
-                        "DELETE FROM dubbo_snapshot WHERE key NOT IN "
-                        "(SELECT key FROM dubbo_snapshot ORDER BY saved DESC LIMIT ?)",
+                        "DELETE FROM dubbo_snapshot_v2 WHERE key NOT IN "
+                        "(SELECT key FROM dubbo_snapshot_v2 ORDER BY saved DESC LIMIT ?)",
                         (_MAX_ENTRIES,),
                     )
         except (OSError, sqlite3.Error):

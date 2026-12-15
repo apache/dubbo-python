@@ -16,7 +16,8 @@
 # under the License.
 
 import math
-from contextlib import asynccontextmanager
+import sqlite3
+from contextlib import asynccontextmanager, closing
 
 import anyio
 import pytest
@@ -98,6 +99,19 @@ async def test_a_snapshot_is_read_however_old_and_corruption_never_blocks_discov
     assert path.read_bytes() == b"not a database"
 
 
+async def test_expired_snapshots_of_an_earlier_release_do_not_become_permanent_on_upgrade(tmp_path):
+    snapshot = Snapshot(tmp_path / "registry.db", "test")
+    with closing(sqlite3.connect(snapshot.path)) as db, db:
+        db.execute("CREATE TABLE dubbo_snapshot (key TEXT PRIMARY KEY, value TEXT, saved REAL, expires REAL)")
+        db.execute("INSERT INTO dubbo_snapshot VALUES ('test', 'expired', 1, 2)")
+
+    assert await snapshot.read() is None
+    await snapshot.write("current")
+    assert await snapshot.read() == "current"
+    await snapshot.write(None)
+    assert await snapshot.read() is None
+
+
 async def test_the_file_keeps_the_snapshots_saved_last(tmp_path, monkeypatch):
     monkeypatch.setattr("dubbo.utils.cache._MAX_ENTRIES", 2)
     now = [10.0]
@@ -164,19 +178,25 @@ async def test_a_snapshot_serves_a_restart_during_an_outage_until_the_registry_a
         assert await anext(values) == [moved]
 
 
-async def test_an_empty_answer_of_the_registry_removes_the_snapshot(tmp_path, saved):
+@pytest.mark.parametrize("cancel", [False, True], ids=["exit", "cancel-subscription"])
+async def test_an_empty_answer_of_the_registry_removes_the_snapshot(tmp_path, saved, cancel):
     snapshot = Snapshot(tmp_path / "registry.db", "test")
     source = Latest()
     source.publish([URL.parse("tri://localhost:50051/api.Test")])
 
-    async with cached(snapshot, _subscription(source, [False])) as values:
-        assert await anext(values) != []
-        assert await saved.receive() == '["tri://localhost:50051/api.Test"]'
-        source.publish([])
-        assert await anext(values) == []
-        assert await saved.receive() is None
+    with anyio.CancelScope() as subscription:
+        async with cached(snapshot, _subscription(source, [False])) as values:
+            assert await anext(values) != []
+            assert await saved.receive() == '["tri://localhost:50051/api.Test"]'
+            source.publish([])
+            assert await anext(values) == []
+            # Close immediately, without giving a background writer another turn.
+            if cancel:
+                subscription.cancel()
 
     assert await snapshot.read() is None
+    async with cached(snapshot, _subscription(source, [True])) as restarted:
+        assert await anext(restarted) == []
 
 
 async def test_a_notification_reaches_the_reference_before_the_file_is_written(tmp_path, monkeypatch):
@@ -202,9 +222,22 @@ async def test_a_notification_reaches_the_reference_before_the_file_is_written(t
         source.publish(providers[2])
         assert await anext(values) == providers[2]
         release.set()
-        await anyio.wait_all_tasks_blocked()
 
     assert written == ['["tri://localhost:1/api.Test"]', '["tri://localhost:3/api.Test"]']
+
+
+async def test_a_blocked_writer_cannot_hold_a_closing_subscription_open(tmp_path, monkeypatch):
+    async def write(self, value):
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(Snapshot, "write", write)
+    source = Latest()
+    source.publish([])
+    async with cached(Snapshot(tmp_path / "registry.db", "test"), _subscription(source, [False])) as values:
+        assert await anext(values) == []
+        started = anyio.current_time()
+
+    assert anyio.current_time() == pytest.approx(started + snapshots._FLUSH_TIMEOUT)
 
 
 async def test_sensitive_provider_urls_do_not_reach_the_file(tmp_path, saved):

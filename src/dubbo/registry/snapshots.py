@@ -41,6 +41,8 @@ T = TypeVar("T")
 
 # Seconds the providers known last outlive an empty notification.
 _EMPTY_PROTECTION_GRACE = 30.0
+# Seconds to finish a local write and the latest pending update on shutdown.
+_FLUSH_TIMEOUT = 1.0
 
 
 @asynccontextmanager
@@ -102,6 +104,8 @@ async def cached(
     """
     latest: Latest[list[URL]] = Latest()
     saving: Latest[list[URL]] = Latest()
+    # The directory cancels its subscription even on normal shutdown. Only shield local disk I/O.
+    writer = anyio.CancelScope(shield=True)
     live = False
 
     async def receive(urls: list[URL]) -> None:
@@ -111,28 +115,34 @@ async def cached(
         saving.publish(urls)
 
     async def save() -> None:
-        async for urls in saving:
-            # Do not persist credentials or turn a masked token into a callable address.
-            public = [
-                str(url) for url in urls if not url.userinfo and str(url) == url.render_as_string(hide_secrets=False)
-            ]
-            await snapshot.write(dump_json(public) if public else None)
+        with writer:
+            async for urls in saving:
+                # Do not persist credentials or turn a masked token into a callable address.
+                public = [
+                    str(url)
+                    for url in urls
+                    if not url.userinfo and str(url) == url.render_as_string(hide_secrets=False)
+                ]
+                await snapshot.write(dump_json(public) if public else None)
 
     async with create_background_task_group() as tasks:
         tasks.start_soon(save)
-        await tasks.start(partial(follow, retry_first=deferred), subscribe, receive, "registry snapshots")
-        if not live:
-            text = await snapshot.read()
-            if text is not None and not live:
-                try:
-                    urls = [URL.parse(item) for item in load_json(text)]
-                except (TypeError, AttributeError, ValueError):
-                    _logger.warning("Ignoring invalid registry snapshot in %s", snapshot.path)
-                else:
-                    latest.publish(urls)
-            if not live and latest.empty:
-                latest.publish([])
         try:
+            await tasks.start(partial(follow, retry_first=deferred), subscribe, receive, "registry snapshots")
+            if not live:
+                text = await snapshot.read()
+                if text is not None and not live:
+                    try:
+                        urls = [URL.parse(item) for item in load_json(text)]
+                    except (TypeError, AttributeError, ValueError):
+                        _logger.warning("Ignoring invalid registry snapshot in %s", snapshot.path)
+                    else:
+                        latest.publish(urls)
+                if not live and latest.empty:
+                    latest.publish([])
             yield aiter(latest)
         finally:
+            # Stop notifications and drain the last one, including a removal that raced with shutdown.
+            saving.close()
+            writer.deadline = anyio.current_time() + _FLUSH_TIMEOUT
             tasks.cancel_scope.cancel()

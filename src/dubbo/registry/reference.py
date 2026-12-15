@@ -179,7 +179,9 @@ async def _create_invoker(
     # As in Java ReferenceConfig, the last registry selects the outer cluster.
     # Each directory keeps the reference's policy for its own providers.
     policy = registries[-1].parameters.get(CLUSTER_KEY, ZONE_AWARE_CLUSTER)
-    return await create_cluster(url.update_parameters({CLUSTER_KEY: policy}), StaticDirectory(invokers))
+    if len(invokers) > len(registries):
+        routers.append(MediaRouter(url, direct=True, registries=invokers[: len(registries)]))
+    return await create_cluster(url.update_parameters({CLUSTER_KEY: policy}), StaticDirectory(invokers, routers))
 
 
 def _choice(registry: URL) -> dict[str, str]:

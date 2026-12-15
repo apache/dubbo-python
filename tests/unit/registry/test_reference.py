@@ -21,6 +21,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import anyio
+import attrs
 import pytest
 
 from dubbo.cluster import LoadBalance
@@ -281,6 +282,52 @@ async def _two_registries(memory_zookeeper: Any, east: str, west: str) -> AsyncI
                 while len(fake.referred) < 2:
                     await fake.changed.wait()
             yield invoker
+
+
+@pytest.mark.parametrize("compatible", [None, "direct", "discovered"])
+async def test_mixed_references_filter_direct_urls_before_choosing_a_provider(
+    memory_zookeeper, monkeypatch, compatible
+):
+    fake = _FakeProtocol()
+
+    async def protocol(name, scope):
+        return fake
+
+    monkeypatch.setattr(reference, "get_protocol", protocol)
+    async with ApplicationScope() as scope, AsyncExitStack() as stack:
+        attributes = {APPLICATION_SCOPE: scope}
+        registry = URL.parse("zookeeper://127.0.0.1:2181?client=memory&register-mode=interface").replace(
+            attributes=attributes
+        )
+        url = URL.parse("consumer://10.0.0.9/test.Greeter?application=web").replace(attributes=attributes)
+        definition = Service(interface="test.Greeter", methods=())
+        direct = [URL.parse("dubbo://binary:1/test.Greeter")]
+        if compatible == "direct":
+            direct.append(URL.parse("tri://direct:2/test.Greeter?tri.content-types=application/json"))
+        request = attrs.evolve(_GREET, content_type="application/json")
+        async with reference.refer(url, definition, direct, [registry], generic=None) as invoker:
+            if compatible == "discovered":
+                # The outer directory does not change when the registry first finds a provider.
+                unavailable = await invoker.invoke(request)
+                assert unavailable.error is not None
+                assert unavailable.error.status == Status.FAILED_PRECONDITION
+                interface = await get_interface_registry(registry)
+                provider = URL.parse(
+                    "tri://discovered:3/test.Greeter?application=greeter&tri.content-types=application/json"
+                )
+                await stack.enter_async_context(interface.register(provider))
+                with anyio.fail_after(5):
+                    while len(fake.referred) < 2:
+                        await fake.changed.wait()
+            result = await invoker.invoke(request)
+            if compatible is None:
+                assert result.error is not None
+                assert result.error.status == Status.FAILED_PRECONDITION
+                assert fake.calls == []
+                assert (await invoker.invoke(_GREET)).value == "binary"
+            else:
+                assert result.value == compatible
+                assert [host for host, _ in fake.calls] == [compatible]
 
 
 async def test_provider_updates_log_registry_addresses_without_connection_parameters(memory_zookeeper, caplog):
