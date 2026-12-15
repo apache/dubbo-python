@@ -88,21 +88,28 @@ async def test_watches_instances_until_none_are_left(nacos_url, ephemeral):
 
 
 @pytest.mark.nacos
-async def test_keeps_an_instance_kept_again_when_the_keeper_it_replaced_exits(nacos_url):
+@pytest.mark.parametrize("old_first", [True, False], ids=["old-first", "new-first"])
+async def test_only_the_latest_keeper_at_an_address_can_remove_the_instance(nacos_url, old_first):
     service, group = f"providers:test.Nacos{uuid.uuid4().hex}::", "dubbo-test"
     old = NacosInstance(host="10.9.9.9", port=1234, metadata={"weight": "100"})
     new = NacosInstance(host="10.9.9.9", port=1234, metadata={"weight": "53"})
 
     async with ApplicationScope() as scope:
         client = await get_nacos_naming_client(URL.parse(nacos_url).replace(attributes={APPLICATION_SCOPE: scope}))
-        async with client.watch(service, group) as snapshots:
-            async with AsyncExitStack() as stack:
-                earlier = AsyncExitStack()
-                await earlier.enter_async_context(client.keep_registered(service, group, old))
-                await _until(snapshots, lambda instances: instances == [old])
-                await stack.enter_async_context(client.keep_registered(service, group, new))
+        async with (
+            client.watch(service, group) as snapshots,
+            AsyncExitStack() as earlier,
+            AsyncExitStack() as later,
+        ):
+            await earlier.enter_async_context(client.keep_registered(service, group, old))
+            await _until(snapshots, lambda instances: instances == [old])
+            await later.enter_async_context(client.keep_registered(service, group, new))
+            if old_first:
                 await earlier.aclose()
-                await _until(snapshots, lambda instances: instances == [new])
+            await _until(snapshots, lambda instances: instances == [new])
+
+            await later.aclose()
+            # Even with the earlier keeper still open, its old metadata must not return.
             await _until(snapshots, lambda instances: instances == [])
 
 
@@ -234,17 +241,18 @@ async def test_watches_of_one_service_end_one_by_one(nacos_url):
 
 
 @pytest.mark.nacos
-async def test_instance_that_the_server_refuses_fails_the_keeper_and_leaves_what_was_registered(nacos_url):
+@pytest.mark.parametrize("port", [1, 2], ids=["replace", "add"])
+async def test_instance_that_the_server_refuses_fails_the_keeper_and_leaves_what_was_registered(nacos_url, port):
     service, group = f"providers:test.Nacos{uuid.uuid4().hex}::", "dubbo-test"
     kept = NacosInstance(host="10.9.9.9", port=1, metadata={"side": "provider"})
     # Nacos limits the metadata of an instance to a thousand characters.
-    refused = NacosInstance(host="10.9.9.9", port=2, metadata={"methods": "a," * 50000})
+    refused = NacosInstance(host="10.9.9.9", port=port, metadata={"methods": "a," * 50000})
 
-    seen: list[list[int]] = []
+    seen: list[NacosInstance] = []
 
     async with _naming_clients(nacos_url, 2) as [owner, watching]:
         async with owner.keep_registered(service, group, kept):
-            with pytest.raises(NacosError, match=r"cannot register 10\.9\.9\.9:2 in providers:test\.Nacos"):
+            with pytest.raises(NacosError, match=rf"cannot register 10\.9\.9\.9:{port} in providers:test\.Nacos"):
                 async with owner.keep_registered(service, group, refused):
                     pytest.fail("the instance was not registered")
 
@@ -258,11 +266,11 @@ async def test_instance_that_the_server_refuses_fails_the_keeper_and_leaves_what
         ):
             with anyio.fail_after(10):
                 async for instances in snapshots:
-                    seen.append([instance.port for instance in instances])
-                    if seen[-1] == [3]:
+                    seen.extend(instances)
+                    if [instance.port for instance in instances] == [3]:
                         break
 
-    assert all(2 not in ports for ports in seen)
+    assert all(instance == kept or instance.port != port for instance in seen)
 
 
 @pytest.mark.nacos

@@ -79,6 +79,11 @@ optional parts, such as `pip install "apache-dubbo[zookeeper]"`:
 | `protoc` | `grpcio-tools`, to generate contracts from `.proto` files |
 | `http3` | [ngquic](https://pypi.org/project/ngquic/), to serve and call Triple over HTTP/3 |
 
+If you previously selected the official Nacos client with `client=sdk`,
+install `apache-dubbo[nacos-sdk]` and use `client=nacos-sdk` on each Nacos
+address. To use the new default, install `apache-dubbo[nacos]` and omit
+the `client` parameter.
+
 ## Quick start
 
 A service is declared once as a contract, which both sides import.

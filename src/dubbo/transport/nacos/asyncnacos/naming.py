@@ -20,6 +20,7 @@ import math
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Self
+from weakref import WeakValueDictionary
 
 import anyio
 
@@ -45,7 +46,7 @@ class AsyncnacosNamingClient(NacosNamingClient):
     asyncnacos reconnects by itself, and then registers its instances and
     watches again. It registers together the instances of a service that
     its open keepers hold, the one kept last at an address replacing an
-    earlier one there for as long as its keeper stays. A keeper that
+    earlier one there even after the new keeper exits. A keeper that
     exits waits for the server up to the timeout, then leaves the removal
     to asyncnacos, which tries again in the background, as it does at once
     for a keeper that is cancelled. Persistent instances are registered and
@@ -58,6 +59,8 @@ class AsyncnacosNamingClient(NacosNamingClient):
         super().__init__(url)
         self._client = NamingClient(**client_args(url))
         self._naming: NamingClient | None = None
+        self._ephemeral: dict[tuple[str, str, str, int], AsyncExitStack] = {}
+        self._registering: WeakValueDictionary[tuple[str, str, str, int], anyio.Lock] = WeakValueDictionary()
         # The keeper and the instance of each persistent address, as the server holds them, by service and group.
         self._persistent: dict[tuple[str, str, str, int], tuple[object, Instance]] = {}
         self._persisting = anyio.Lock()
@@ -71,13 +74,25 @@ class AsyncnacosNamingClient(NacosNamingClient):
                 yield
             return
 
+        name, group_name = service_name(service), service_name(group)
+        address = (name, group_name, instance.host, instance.port)
         async with AsyncExitStack() as stack:
-            with translate_errors(f"register {instance.host}:{instance.port} in {service}"):
-                registered = Instance(ip=instance.host, port=instance.port, metadata=dict(instance.metadata))
-                await stack.enter_async_context(
-                    naming.register(service_name(service), registered, group=service_name(group))
-                )
-            yield
+            async with self._registering.setdefault(address, anyio.Lock()):
+                with translate_errors(f"register {instance.host}:{instance.port} in {service}"):
+                    registered = Instance(ip=instance.host, port=instance.port, metadata=dict(instance.metadata))
+                    await stack.enter_async_context(naming.register(name, registered, group=group_name))
+
+                # asyncnacos restores a previous registration when its replacement exits.
+                # Retire it only after the server has accepted the new registration.
+                previous = self._ephemeral.pop(address, None)
+                if previous is not None:
+                    await previous.aclose()
+                self._ephemeral[address] = stack
+            try:
+                yield
+            finally:
+                if self._ephemeral.get(address) is stack:
+                    del self._ephemeral[address]
 
     @asynccontextmanager
     async def watch(self, service: str, group: str) -> AsyncGenerator[AsyncIterator[list[NacosInstance]]]:
