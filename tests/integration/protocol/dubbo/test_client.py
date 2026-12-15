@@ -142,8 +142,11 @@ async def test_a_service_of_version_0_0_0_is_one_without_a_version(
 async def test_a_call_travels_over_tls(protocol: DubboProtocol, impl, export, refer) -> None:
     exporter = await export(protocol, impl, f"?ssl-enabled=true&tls-cert-file={_CERT_FILE}&tls-key-file={_KEY_FILE}")
 
-    users = await refer(protocol, exporter, f"?ssl-enabled=true&ca-cert-file={_CERT_FILE}&tls-server-name=localhost")
-    cleartext = await refer(protocol, exporter)
+    # The first call includes the TLS handshake. Allow the full three-second connection timeout.
+    users = await refer(
+        protocol, exporter, f"?ssl-enabled=true&ca-cert-file={_CERT_FILE}&tls-server-name=localhost&timeout=5000"
+    )
+    cleartext = await refer(protocol, exporter, "?timeout=5000")
 
     assert (await users.find("bob", 1)).name == "bob"
     with pytest.raises(RpcError) as caught:
