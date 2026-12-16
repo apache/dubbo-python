@@ -33,7 +33,7 @@ async def test_the_clock_waits_for_a_connect_to_this_host(monkeypatch) -> None:
 
     loop = asyncio.get_running_loop()
     # The platform's loop, under the virtual clock.
-    monkeypatch.setattr(type(loop).__bases__[0], "sock_connect", slow_connect)
+    monkeypatch.setattr(type(loop).__bases__[-1], "sock_connect", slow_connect)
     timer = loop.create_task(asyncio.sleep(3))
     with socket.socket() as sock:
         await loop.sock_connect(sock, ("127.0.0.1", 1))

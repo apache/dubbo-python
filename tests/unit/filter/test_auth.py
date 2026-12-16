@@ -15,6 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import csv
+from pathlib import Path
+
 import pytest
 
 from dubbo import Result, Status
@@ -24,16 +27,15 @@ from dubbo.url import RPC_CREDENTIALS, RpcCredentials
 pytestmark = pytest.mark.anyio
 
 
-@pytest.mark.parametrize(
-    ("scheme", "identity", "secret", "field", "expected"),
-    [
-        ("basic", "alice", "你好", "authorization", "Basic YWxpY2U65L2g5aW9"),
-        ("accesskey", "sample", "test-only", "signature", "fE/1X8zATR6erKDbpjGU2t4gPXuhxJ6t2kPLKmkzzk8="),
-    ],
-)
-async def test_java_auth_vectors(scheme, identity, secret, field, expected, url, call, ending, monkeypatch):
-    # Dubbo 3.3.7 BasicAuthenticator.sign and SignatureUtils.sign, with
-    # URL.getColonSeparatedKey() for test.Greeter:1.2:blue and method greet.
+def _java_vectors() -> list[dict[str, str]]:
+    """What Dubbo Java attaches to the call of ``greet`` on ``test.Greeter``, version 1.2, group blue, at 1700000000000."""
+    with Path(__file__).with_name("data").joinpath("auth.csv").open(encoding="utf-8", newline="") as capture:
+        return list(csv.DictReader(capture))
+
+
+@pytest.mark.parametrize("vector", _java_vectors(), ids=lambda vector: vector["scheme"])
+async def test_java_auth_vectors(vector, url, call, ending, monkeypatch):
+    scheme, identity, secret, field, expected = vector.values()
     monkeypatch.setattr("dubbo.filter.auth.time.time_ns", lambda: 1700000000000000000)
     credentials = RpcCredentials("test.Greeter", scheme, identity, secret)
     config = url.replace(

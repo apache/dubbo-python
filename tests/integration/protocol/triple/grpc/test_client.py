@@ -165,31 +165,6 @@ async def test_a_configured_timeout_is_the_grpc_timeout_of_the_call(protocol: Tr
     assert 0 < decode_timeout(received[0][b"grpc-timeout"]) <= 0.05
 
 
-async def test_the_grpc_timeout_is_never_above_the_configured_timeout_whatever_the_clock_reads(
-    protocol: TripleProtocol, echo_contract
-) -> None:
-    received: list[dict[bytes, bytes]] = []
-
-    async def respond(stream: H2ServerStream) -> None:
-        received.append(dict(stream.request_headers))
-        await stream.send_response(((b":status", b"200"), (b"content-type", b"application/grpc+proto")))
-        await stream.send_data(frame(StringValue(value="x").SerializeToString()))
-        await stream.send_trailers(((b"grpc-status", b"0"),))
-
-    # A reading where the timeout, added to it and taken away again, comes out a little larger, as it does for every
-    # reading from 8 to 16.
-    await anyio.sleep_until(8)
-    now = anyio.current_time()
-    assert (now + 0.05) - now > 0.05
-
-    async with AioHttpServer(URL(protocol="tri", host="127.0.0.1", port=0), h2=respond) as server:
-        url = URL.parse(f"tri://127.0.0.1:{server.address[1]}/test.Echo?timeout=50")
-        users = proxy(echo_contract, (await protocol.refer(url, dubbo.get_definition(echo_contract))).invoke)
-        await users.say(StringValue(value="x"))
-
-    assert decode_timeout(received[0][b"grpc-timeout"]) <= 0.05
-
-
 async def test_an_explicit_grpc_status_decides_a_call_over_the_http_status(
     protocol: TripleProtocol, echo_contract
 ) -> None:

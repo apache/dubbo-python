@@ -50,7 +50,6 @@ __all__ = [
     "AUTH_KEY",
     "BACKUP_KEY",
     "BROADCAST_FAIL_PERCENT_KEY",
-    "BUFFER_KEY",
     "CATEGORY_KEY",
     "CA_CERT_FILE_KEY",
     "CHECK_KEY",
@@ -117,21 +116,14 @@ __all__ = [
     "DUBBO_VERSION",
     "DUBBO_VERSION_KEY",
     "DYNAMIC_KEY",
-    "EMPTY_PROTECTION_TIMEOUT_KEY",
     "ENABLE_EMPTY_PROTECTION_KEY",
-    "ENABLE_PUSH_KEY",
     "ENDPOINTS_KEY",
     "ENVIRONMENT_KEY",
     "EXECUTES_KEY",
-    "EXECUTOR_KEY",
-    "EXECUTOR_MANAGEMENT_MODE_KEY",
-    "EXHAUSTED_LISTENERS_KEY",
-    "EXPORTER_LISTENER_KEY",
     "EXTRA_KEYS_KEY",
     "EXT_PROTOCOL_KEY",
     "FAILBACK_TASKS_KEY",
     "FILE_CACHE_KEY",
-    "FILE_CACHE_TTL_KEY",
     "FILE_KEY",
     "FORCE_TAG_KEY",
     "FORKS_KEY",
@@ -151,7 +143,6 @@ __all__ = [
     "INITIAL_UNI_WINDOW_SIZE_KEY",
     "INITIAL_WINDOW_SIZE_KEY",
     "INTERFACE_KEY",
-    "INVOKER_LISTENER_KEY",
     "IS_EXTRA_KEY",
     "KEEP_ALIVE_INTERVAL_KEY",
     "KEEP_ALIVE_KEY",
@@ -160,7 +151,6 @@ __all__ = [
     "LAZY_KEY",
     "LEAST_ACTIVE_LOADBALANCE",
     "LOADBALANCE_KEY",
-    "LOCAL_PROTOCOL",
     "MAX_ACK_DELAY_KEY",
     "MAX_BODY_SIZE_KEY",
     "MAX_CHUNK_SIZE_KEY",
@@ -247,6 +237,7 @@ __all__ = [
     "RETRY_TIMES_KEY",
     "RETURN_KEY",
     "ROUTER_KEY",
+    "SCOPE_KEY",
     "SECRET_KEY_KEY",
     "SENT_KEY",
     "SERIALIZATION_IDS",
@@ -279,12 +270,10 @@ __all__ = [
     "TRI_HTTP_VERSION_KEY",
     "TRI_SERIALIZATIONS_KEY",
     "UNLOAD_CLUSTER_RELATED_KEY",
-    "URL_MERGE_PROCESSOR_KEY",
     "VERBOSE_KEY",
     "VERSION_KEY",
     "WARMUP_KEY",
     "WEIGHT_KEY",
-    "WINDOW_UPDATE_RATIO_KEY",
     "ZONE_AWARE_CLUSTER",
     "ZONE_KEY",
     "MetadataType",
@@ -300,13 +289,11 @@ ACTIVES_KEY = "actives"  # Calls of a method a consumer makes to one provider at
 ACCEPTS_KEY = "accepts"  # Registry protocol selection or server TCP connection limit.
 AUTH_KEY = "auth"
 AUTHENTICATOR_KEY = "authenticator"
-BUFFER_KEY = "buffer"
 KEEP_ALIVE_KEY = "keep.alive"
 VERBOSE_KEY = "verbose"
 MERGER_KEY = "merger"
 MESH_ENABLE_KEY = "mesh-enable"
 UNLOAD_CLUSTER_RELATED_KEY = "unloadClusterRelated"
-URL_MERGE_PROCESSOR_KEY = "url-merge-processor"
 APPLICATION_KEY = "application"  # Name of the application that calls or serves.
 APPLICATION_VERSION_KEY = "application.version"
 ARCHITECTURE_KEY = "architecture"  # Architecture of the application, as its owners describe it.
@@ -322,9 +309,6 @@ DEPRECATED_KEY = "deprecated"  # "true" on a service or method that consumers ar
 ENVIRONMENT_KEY = "environment"  # Environment the application runs in, such as "test" or "product".
 DOCUMENT_KEY = "document"
 LAYER_KEY = "layer"
-EXECUTOR_KEY = "executor"
-EXHAUSTED_LISTENERS_KEY = "threadpool.exhausted.listeners"
-EXECUTOR_MANAGEMENT_MODE_KEY = "executor-management-mode"
 QUEUES_KEY = "queues"
 THREADS_KEY = "threads"
 EXECUTES_KEY = "executes"  # Calls of a method a provider serves at once.
@@ -351,12 +335,10 @@ RETRIES_KEY = "retries"  # Attempts after a failed one that a call may make.
 RETRY_PERIOD_KEY = "retry-period"  # Milliseconds between metadata report attempts.
 RETRY_TIMES_KEY = "retry-times"
 ROUTER_KEY = "router"  # Routers of a reference, separated by commas.
+SCOPE_KEY = "scope"  # "local" on a reference that calls a service of its own application in process.
 SECRET_KEY_KEY = "secretKey"  # Secret of "accessKey".
 SERIALIZATION_KEY = "serialization"
 SERVER_KEY = "server"  # Name of the server implementation.
-EXPORTER_LISTENER_KEY = "exporter.listener"
-LOCAL_PROTOCOL = "injvm"
-INVOKER_LISTENER_KEY = "invoker.listener"
 SERVICE_FILTER_KEY = "service.filter"  # Filters of a service, separated by commas.
 SESSION_KEY = "session"  # Milliseconds a ZooKeeper session survives without a connection.
 SHUTWAIT_KEY = "shutwait"  # Milliseconds a closing server waits for running requests.
@@ -388,11 +370,9 @@ TIMESTAMP_KEY = "timestamp"  # Milliseconds since the epoch when the URL was reg
 # Keys of registry URLs.
 CYCLE_REPORT_INTERVAL_KEY = "cycle-report-interval"
 CYCLE_REPORT_KEY = "cycle-report"
-EMPTY_PROTECTION_TIMEOUT_KEY = "empty-protection-timeout"
 ENABLE_EMPTY_PROTECTION_KEY = "enable-empty-protection"
 EXTRA_KEYS_KEY = "extra-keys"  # Further parameters, separated by commas, that simplified URLs keep.
 FILE_CACHE_KEY = "file-cache"
-FILE_CACHE_TTL_KEY = "file-cache-ttl"
 FILE_KEY = "file"
 PREFERRED_KEY = "preferred"  # "true" on the registry whose providers a reference calls first.
 REGISTER_KEY = "register"  # "false" registers nothing with the registry.
@@ -441,8 +421,6 @@ INITIAL_UNI_WINDOW_SIZE_KEY = "initial-uni-window-size"  # Bytes, for each QUIC 
 INITIAL_WINDOW_SIZE_KEY = "initial-window-size"  # Bytes, for each stream.
 KEEP_ALIVE_INTERVAL_KEY = "keep-alive-interval"  # Milliseconds without traffic before a PING.
 KEEP_ALIVE_TIMEOUT_KEY = "keep-alive-timeout"  # Milliseconds to wait for the PING acknowledgement.
-ENABLE_PUSH_KEY = "enable-push"
-WINDOW_UPDATE_RATIO_KEY = "window-update-ratio"
 HEADER_TABLE_SIZE_KEY = "header-table-size"
 MAX_BODY_SIZE_KEY = "max-body-size"
 MAX_CHUNK_SIZE_KEY = "max-chunk-size"

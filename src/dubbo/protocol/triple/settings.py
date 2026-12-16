@@ -89,6 +89,8 @@ class TripleSettings:
         max_body_size: Bytes per plain HTTP request.
         max_response_body_size: Bytes per response body, if bounded.
         max_send_message_size: Bytes per outgoing gRPC message, if bounded.
+        max_response_message_size: Bytes per gRPC message a server answers
+            with, the smaller of the two above, if either bounds it.
         compressors: The compressors a peer's encoding may name.
         encoding: The encoding the ``compressor`` parameter names, identity
             when absent.
@@ -99,6 +101,7 @@ class TripleSettings:
     max_body_size: int
     max_response_body_size: int | None
     max_send_message_size: int | None
+    max_response_message_size: int | None
     compressors: Compressors
     encoding: bytes
     compressor: Compressor | None
@@ -131,6 +134,7 @@ class TripleSettings:
             max_body_size=body,
             max_response_body_size=response,
             max_send_message_size=send,
+            max_response_message_size=min((limit for limit in (send, response) if limit is not None), default=None),
             compressors=compressors,
             encoding=encoding,
             compressor=compressor,

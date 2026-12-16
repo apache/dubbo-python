@@ -15,12 +15,14 @@
 # specific language governing permissions and limitations
 # under the License.
 
+# Each ecosystem opens one pull request a month for its updates. Security updates come as soon as an advisory
+# names a dependency, one pull request each.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     groups:
       actions:
         patterns: ["*"]
@@ -29,7 +31,17 @@ updates:
     # The lock follows new releases; the lowest versions the package takes stay as they are.
     versioning-strategy: increase-if-necessary
     schedule:
-      interval: weekly
+      interval: monthly
     groups:
       python:
+        patterns: ["*"]
+  # The Go programs of the interop sample and the benchmarks.
+  - package-ecosystem: gomod
+    directories:
+      - /benchmark/go
+      - /samples/interop/go/go
+    schedule:
+      interval: monthly
+    groups:
+      go:
         patterns: ["*"]

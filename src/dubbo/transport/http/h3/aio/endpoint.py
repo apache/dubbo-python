@@ -234,7 +234,7 @@ class AioQuicEndpoint(asyncio.DatagramProtocol):
         # Stateless replies, such as a refusal, go out with the next flush.
         self._schedule_endpoint()
 
-    def reached(self, results: Iterable[ngquic.BaseConnection | ngquic.Incoming]) -> None:
+    def reached(self, results: Iterable[ngquic.BaseConnection | ngquic.Incoming | ngquic.Misrouted]) -> None:
         """Handle the connections and attempts that datagrams the engine took in a batch reached."""
         for result in results:
             self._reach(result)
@@ -268,16 +268,17 @@ class AioQuicEndpoint(asyncio.DatagramProtocol):
         self._connections.clear()
         self._pending.clear()
 
-    def _reach(self, result: ngquic.BaseConnection | ngquic.Incoming) -> None:
+    def _reach(self, result: ngquic.BaseConnection | ngquic.Incoming | ngquic.Misrouted) -> None:
         if isinstance(result, ngquic.Incoming):
             if self._on_incoming is None:
                 result.ignore()
             else:
                 self._on_incoming(result)
-        else:
+        elif isinstance(result, ngquic.BaseConnection):
             connection = self._connections.get(result)
             if connection is not None:
                 self.schedule(connection)
+        # A datagram for another instance comes only to an endpoint with an instance_id, which none sets: dropped.
 
     def _schedule_endpoint(self) -> None:
         if not self._flush_scheduled and self._loop is not None:

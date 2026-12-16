@@ -26,7 +26,6 @@ import org.apache.dubbo.config.ProtocolConfig;
 import org.apache.dubbo.config.ReferenceConfig;
 import org.apache.dubbo.config.ServiceConfig;
 import org.apache.dubbo.config.bootstrap.DubboBootstrap;
-import org.apache.dubbo.rpc.RpcContext;
 
 /** Local, direct Triple calls with fixed test credentials. */
 public class AuthProbe {
@@ -49,16 +48,7 @@ public class AuthProbe {
             protocol.setHost("127.0.0.1");
             ServiceConfig<UserService> service = new ServiceConfig<>();
             service.setInterface(UserService.class);
-            service.setRef(new JavaServer.UserServiceImpl() {
-                @Override
-                public String pick(int value) {
-                    if (value == 8) {
-                        return RpcContext.getServerAttachment().getAttachment("traceparent")
-                                + " " + RpcContext.getServerAttachment().getAttachment("baggage");
-                    }
-                    return super.pick(value);
-                }
-            });
+            service.setRef(new JavaServer.UserServiceImpl());
             service.setProtocol(protocol);
             service.setGroup("blue");
             service.setVersion("1.2");
@@ -76,8 +66,6 @@ public class AuthProbe {
             configure(reference, args[1]);
             bootstrap.reference(reference).start();
             try {
-                RpcContext.getClientAttachment().setAttachment(
-                        "traceparent", "00-0123456789abcdef0123456789abcdef-fedcba9876543210-01");
                 System.out.println(reference.get().pick(7));
             } finally {
                 bootstrap.stop();

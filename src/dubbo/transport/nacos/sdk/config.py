@@ -51,8 +51,8 @@ class SdkNacosConfigClient(NacosConfigClient):
     that Nacos refuses, such as one with ``*``, holds no configuration: it is
     read as ``None`` and watched as ``None`` that never changes, with one
     warning, since Nacos would fail the other watches sent with it. An
-    update whose writes keep conflicting with others fails after ten
-    seconds.
+    update whose reads or writes keep conflicting with the writes of others
+    fails after ten seconds.
     """
 
     def __init__(self, url: URL) -> None:
@@ -73,8 +73,12 @@ class SdkNacosConfigClient(NacosConfigClient):
         config = self._connected()
         data_id, group = config_name(data_id), config_name(group)
 
-        async def read() -> tuple[str | None, str]:
-            current = await self._read(config, data_id, group)
+        async def read() -> tuple[str | None, str] | None:
+            try:
+                current = await self._read(config, data_id, group)
+            except _Declined:
+                # A writer holds the key. Retry the read under the same deadline as a conflicting write.
+                return None
             return current, hashlib.md5(current.encode()).hexdigest() if current else MISSING_MD5
 
         async def write(content: str, md5: str) -> bool:
@@ -162,14 +166,19 @@ class SdkNacosConfigClient(NacosConfigClient):
     @staticmethod
     async def _read(config: NacosConfigService, data_id: str, group: str) -> str | None:
         content = await call(config.get_config(ConfigParam(data_id=data_id, group=group)), f"read {data_id}")
-        # nacos-sdk-python 3.2.0 answers a failed read with the (content, key) pair of its local cache.
+        # nacos-sdk-python 3.2.0 answers a read that Nacos declines, as it does while the configuration is being
+        # written, with the (content, key) pair of its local cache.
         if isinstance(content, tuple):
             content = content[0]
             if not content:
-                raise NacosError(f"cannot read {data_id}: the server failed and the local cache holds nothing")
+                raise _Declined(f"cannot read {data_id}: the server failed and the local cache holds nothing")
 
         # The SDK returns an empty text for a configuration that does not exist, which Nacos never stores.
         return content or None
+
+
+class _Declined(NacosError):
+    """Nacos declined a read, and the local cache holds no copy of the configuration."""
 
 
 def _conflicts(error: BaseException | None) -> bool:

@@ -26,6 +26,7 @@ import anyio
 import httpx
 import pytest
 
+import dubbo.utils.async_ as async_module
 from dubbo.transport.http.aio import AioHttpServer
 from dubbo.transport.http.h1 import H1ConnectionError, H1ExchangeError
 from dubbo.transport.http.h1.aio import AioH1Client
@@ -351,7 +352,7 @@ async def test_a_response_before_a_request_body_the_server_never_reads_reaches_t
     assert answer.startswith(b"HTTP/1.1 413 ")
 
 
-async def test_a_client_that_never_ends_its_request_is_closed_two_seconds_after_the_response(h1_url) -> None:
+async def test_a_client_that_never_ends_its_request_is_closed_two_seconds_after_the_response(h1_url, on_time) -> None:
     async def handler(exchange) -> None:
         await exchange.send_response(413, ((b"content-length", b"0"),), end_stream=True)
 
@@ -370,21 +371,26 @@ async def test_a_client_that_never_ends_its_request_is_closed_two_seconds_after_
                 await send_on()
         writer.close()
 
-    assert anyio.current_time() - started == pytest.approx(2, abs=0.1)
+    on_time(anyio.current_time() - started, 2)
 
 
+@pytest.mark.memory_network
 async def test_a_request_body_may_take_longer_than_the_timeout_between_its_parts(h1_url) -> None:
     async with AioHttpServer(h1_url(request_body_timeout="100"), h1=echo) as server:
         reader, writer = await raw(server.address[1], b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n")
-        with anyio.fail_after(5):
-            for part in (b"a", b"b", b"c", b"d"):
-                await anyio.sleep(0.06)
-                writer.write(part)
-            answer = await reader.read(1024)
+        started = anyio.current_time()
+        for part in (b"a", b"b", b"c", b"d"):
+            await anyio.sleep(0.06)
+            writer.write(part)
+        # The whole chunked answer, which may arrive in several reads.
+        answer = await reader.readuntil(b"0\r\n\r\n")
+        answered = anyio.current_time() - started
         writer.close()
 
     assert answer.startswith(b"HTTP/1.1 200 ")
     assert b"POST / abcd" in answer
+    # The answer follows the last part at once.
+    assert answered == pytest.approx(0.24)
 
 
 async def test_a_connection_option_that_only_contains_close_still_gets_close(h1_url) -> None:
@@ -569,8 +575,6 @@ async def test_a_connect_tunnel_half_closes(h1_url) -> None:
                 assert received == b"got secret"
 
 
-# Windows refuses the connection after its own retries, in real time.
-@pytest.mark.real_clock
 async def test_closing_the_server_finishes_handlers_and_closes_idle_connections(h1_url) -> None:
     started = anyio.Event()
     release = anyio.Event()
@@ -667,6 +671,7 @@ async def test_a_caller_that_leaves_a_full_pool_while_waiting_leaves_the_connect
     assert served == [b"GET /staying "]
 
 
+@pytest.mark.memory_network
 async def test_an_idle_pooled_connection_closes_after_its_timeout(h1_url) -> None:
     peers = []
 
@@ -682,7 +687,9 @@ async def test_an_idle_pooled_connection_closes_after_its_timeout(h1_url) -> Non
             async with await client.request(b"GET", b"/", (HOST,), end_stream=True) as exchange:
                 await exchange.receive_response()
                 await read_body(exchange)
-            await anyio.sleep(0.2)
+            await anyio.sleep(0.049)
+            assert client._idle
+            await anyio.sleep(0.002)
             assert not client._idle
     assert len(set(peers)) == 2
 
@@ -771,7 +778,10 @@ async def test_a_response_that_asks_to_close_ends_its_connection_and_the_next_re
     assert len(set(peers)) == 2
 
 
-async def test_an_exchange_finished_after_the_client_began_closing_closes_its_connection_at_once(h1_url) -> None:
+async def test_an_exchange_finished_after_the_client_began_closing_closes_its_connection_at_once(
+    h1_url, on_time, monkeypatch
+) -> None:
+    monkeypatch.setattr(async_module, "_CLOSE_GRACE", 5)
     async with AioHttpServer(h1_url(), h1=echo) as server, AioH1Client(h1_url(server.address[1])) as client:
         exchange = await client.request(b"GET", b"/", (HOST,), end_stream=True)
         async with anyio.create_task_group() as tasks:
@@ -782,7 +792,7 @@ async def test_an_exchange_finished_after_the_client_began_closing_closes_its_co
                 await exchange.receive_response()
                 assert await read_body(exchange) == b"GET / "
         # The connection did not wait for the grace period before closing.
-        assert anyio.current_time() - started == pytest.approx(0)
+        on_time(anyio.current_time() - started, 0)
         assert not client._connections
 
 
@@ -805,7 +815,7 @@ async def test_closing_the_client_fails_the_callers_waiting_for_a_connection(h1_
             await holder.abort()
 
 
-async def test_closing_the_client_aborts_a_connection_still_busy_after_the_grace_period(h1_url) -> None:
+async def test_closing_the_client_aborts_a_connection_still_busy_after_the_grace_period(h1_url, on_time) -> None:
     async def silent(exchange) -> None:
         await anyio.sleep_forever()
 
@@ -816,12 +826,12 @@ async def test_closing_the_client_aborts_a_connection_still_busy_after_the_grace
     ):
         started = anyio.current_time()
         await client.aclose()
-        assert anyio.current_time() - started == pytest.approx(1.0)
+        on_time(anyio.current_time() - started, 1.0)
         with pytest.raises(H1ConnectionError):
             await exchange.receive_response()
 
 
-async def test_cancelling_the_close_of_the_client_aborts_its_connections_at_once(h1_url) -> None:
+async def test_cancelling_the_close_of_the_client_aborts_its_connections_at_once(h1_url, on_time) -> None:
     async def silent(exchange) -> None:
         await anyio.sleep_forever()
 
@@ -833,7 +843,7 @@ async def test_cancelling_the_close_of_the_client_aborts_its_connections_at_once
         started = anyio.current_time()
         with anyio.move_on_after(0.1):
             await client.aclose()
-        assert anyio.current_time() - started == pytest.approx(0.1)
+        on_time(anyio.current_time() - started, 0.1)
         assert not client._connections
         with pytest.raises(H1ConnectionError):
             await exchange.receive_response()

@@ -50,11 +50,11 @@ dependencies = [
     "anyio>=4.12.1,<5",
     "attrs>=23.1",
     "cattrs>=23.2",
-    "hessian2>=0.2.1,<0.3",
+    "hessian2>=0.3,<0.4",
     "msgspec>=0.21,<1",
     "multidict>=6.0",
     "ngh2>=0.6,<0.7",
-    "h11r>=0.5,<0.6",
+    "h11r>=0.6,<0.7",
     "protobuf>=6.33.5,<8",
     "psutil>=5.9.5",
     "PyYAML>=6",
@@ -72,7 +72,7 @@ uvloop = ["uvloop>=0.19,<1; sys_platform != 'win32'"]
 # protoc, and google/api/annotations.proto for proto files that declare routes with google.api.http.
 protoc = ["grpcio-tools>=1.74", "googleapis-common-protos>=1.74,<2"]
 # HTTP/3 clients and servers.
-http3 = ["ngquic>=0.2.1,<0.3"]
+http3 = ["ngquic>=0.3,<0.4"]
 
 [project.urls]
 Homepage = "https://dubbo.apache.org/"
@@ -248,7 +248,8 @@ markers = [
     "zookeeper: needs the ZooKeeper whose host:port DUBBO_TEST_ZOOKEEPER holds",
     "nacos: needs the Nacos whose host:port DUBBO_TEST_NACOS holds",
     "samples: runs a sample of samples/ as its README says",
-    "real_clock: waits for a thread or a process, so it runs on the real clock instead of the virtual one",
+    "real_clock: a unit test that waits for a thread or a process, so it runs on the real clock instead of the virtual one",
+    "memory_network: runs on the virtual clock with its sockets in memory, so that its deadlines pass exactly when due",
 ]
 strict_parametrization_ids = true
 # A test whose run, setup and teardown included, outlasts any test that works ends the run with the stack of every

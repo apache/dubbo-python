@@ -54,6 +54,8 @@ _URL = "dubbo.url"
 # Validators the configuration models share.
 positive = attrs.validators.optional(attrs.validators.gt(0))
 non_negative = attrs.validators.optional(attrs.validators.ge(0))
+non_empty = attrs.validators.optional(attrs.validators.min_len(1))
+port_number = attrs.validators.optional([attrs.validators.ge(1), attrs.validators.le(65535)])
 names = attrs.validators.optional(
     attrs.validators.deep_iterable(attrs.validators.instance_of(str), attrs.validators.instance_of(tuple))
 )

@@ -16,6 +16,7 @@
 # under the License.
 
 import base64
+import dataclasses
 from urllib.parse import urlencode
 
 import anyio
@@ -196,3 +197,34 @@ async def test_a_direct_generic_call_cannot_bypass_a_wrapper_only_policy():
                 await target.call("describe", "Ada", 3, types=["java.lang.String", "int"])
             assert rejected.value.status == Status.UNIMPLEMENTED
             assert service.calls == 0
+
+
+@dataclasses.dataclass
+class Note:
+    text: str
+
+
+@dubbo.service("notes.Mixed")
+class Mixed:
+    async def note(self, request: Note) -> Note:
+        return Note(text=request.text.upper())
+
+    async def say(self, request: StringValue) -> StringValue:
+        return request
+
+
+async def test_a_service_serves_a_method_that_only_the_content_type_it_names_can_carry():
+    server = dubbo.Dubbo(
+        application=ApplicationConfig(name="provider"), protocols={"tri": ProtocolConfig(host="127.0.0.1", port=0)}
+    )
+    server.export(Mixed(), config=ServiceConfig(methods={"note": MethodConfig(content_types=(JSON,))}))
+    caller = dubbo.Dubbo(application=ApplicationConfig(name="client"))
+
+    async with server:
+        address = server.exported_urls[0].address
+        reference = ReferenceConfig(methods={"note": MethodConfig(content_type=JSON)})
+        client = caller.refer(Mixed, url=f"tri://{address}", config=reference)
+        async with caller:
+            answers = (await client.note(Note(text="a")), await client.say(StringValue(value="b")))
+
+    assert answers == (Note(text="A"), StringValue(value="b"))

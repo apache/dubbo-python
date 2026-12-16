@@ -47,8 +47,6 @@ _each_client_type = pytest.mark.parametrize(
 )
 
 
-# The clients connect through the threads of grpcio.
-@pytest.mark.real_clock
 @_each_client_type
 async def test_a_cancelled_connection_leaves_no_task_of_its_client(client_type: type) -> None:
     before = asyncio.all_tasks()
@@ -312,8 +310,6 @@ async def _until_read(client: Any, data_id: str, group: str, expected: Callable[
             await anyio.sleep(0.05)
 
 
-# The clients connect through the threads of grpcio.
-@pytest.mark.real_clock
 @_each_client_type
 async def test_a_client_of_a_server_that_is_away_fails_to_connect_and_leaves_no_task(client_type: type) -> None:
     before = asyncio.all_tasks()

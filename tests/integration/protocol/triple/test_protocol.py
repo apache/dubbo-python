@@ -269,8 +269,6 @@ async def test_services_of_one_server_may_differ_in_service_parameters(
     await serve(protocol, URL.parse(f"{address}?version=3&weight=10&warmup=1000&dubbo.tag=gray"), echo_impl_type())
 
 
-# Windows refuses the connection after its own retries, in real time.
-@pytest.mark.real_clock
 async def test_the_server_listens_until_the_protocol_closes(impl, export, refer, echo_contract) -> None:
     async with TripleProtocol() as protocol:
         exporter = await export(protocol, impl)

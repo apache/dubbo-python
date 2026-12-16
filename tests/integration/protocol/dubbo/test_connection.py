@@ -43,6 +43,7 @@ async def test_bytes_that_are_not_dubbo_close_the_connection(protocol: DubboProt
         assert await asyncio.get_running_loop().sock_recv(sock, 1) == b""
 
 
+@pytest.mark.memory_network
 async def test_heartbeats_keep_an_idle_connection_open(protocol, user_service, find_invocation, frame):
     heartbeats = anyio.Event()
     accepted = []
@@ -82,6 +83,7 @@ async def test_heartbeats_keep_an_idle_connection_open(protocol, user_service, f
         tasks.cancel_scope.cancel()
 
 
+@pytest.mark.memory_network
 async def test_heartbeats_keep_a_connection_to_the_server_open(protocol: DubboProtocol, impl, export, frame) -> None:
     exporter = await export(protocol, impl, "?heartbeat=50&heartbeat.timeout=250")
 
@@ -110,13 +112,37 @@ async def test_the_server_acknowledges_a_heartbeat_without_invoking_a_service(pr
     assert body == b"N"
 
 
+@pytest.mark.memory_network
 async def test_a_silent_connection_is_closed(protocol: DubboProtocol, impl, export) -> None:
     exporter = await export(protocol, impl, "?heartbeat=20&heartbeat.timeout=60")
 
     with socket.create_connection(("127.0.0.1", exporter.url.port)) as sock:
+        started = anyio.current_time()
         sock.setblocking(False)
+        assert await asyncio.get_running_loop().sock_recv(sock, 1) == b""
+        assert anyio.current_time() - started == pytest.approx(0.06)
+
+
+async def test_a_connection_that_sends_only_the_start_of_a_header_gives_its_place_to_another_at_its_deadline(
+    protocol: DubboProtocol, impl, export, frame, on_time
+) -> None:
+    exporter = await export(protocol, impl, "?accepts=1&request-header-timeout=200")
+    loop = asyncio.get_running_loop()
+
+    with socket.create_connection(("127.0.0.1", exporter.url.port)) as held:
+        held.setblocking(False)
+        started = anyio.current_time()
+        await loop.sock_sendall(held, b"\xda\xbb")
         with anyio.fail_after(2):
-            assert await asyncio.get_running_loop().sock_recv(sock, 1) == b""
+            assert await loop.sock_recv(held, 1) == b""
+        elapsed = anyio.current_time() - started
+
+    async with await anyio.connect_tcp("127.0.0.1", exporter.url.port) as stream:
+        await stream.send(frame(0xE2, 42, b"N"))
+        header = await BufferedByteReceiveStream(stream).receive_exactly(16)
+
+    on_time(elapsed, 0.2)
+    assert struct.unpack(">HBBqI", header) == (0xDABB, 0x22, 20, 42, 1)
 
 
 async def test_a_connection_whose_peer_reads_nothing_ends_its_calls_on_the_idle_timeout() -> None:

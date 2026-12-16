@@ -17,7 +17,7 @@
 
 """How the values of a method travel as gRPC messages: in the format itself, or wrapped."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from functools import partial
 from typing import Any
 
@@ -25,7 +25,7 @@ import attrs
 from google.protobuf.message import DecodeError, Message
 
 from dubbo._proto.org.apache.dubbo.triple.triple_wrapper_pb2 import TripleRequestWrapper
-from dubbo.protocol.java import caller_error, java_exception, java_type_name
+from dubbo.protocol.java import caller_error, integer_check, java_exception, java_type_name
 from dubbo.rpc.definition import DispatchKey, Method, Service, method_key
 from dubbo.serialization import Codec, JavaSerialization, Serialization
 from dubbo.serialization.protobuf import ProtobufSerialization
@@ -72,11 +72,15 @@ class GrpcMessages:
     exception: Codec[tuple[Any, ...]] | None = None
 
 
-def service_messages(serialization: Serialization, definition: Service) -> dict[DispatchKey, GrpcMessages]:
-    """Build every codec and reject overloads indistinguishable on the wire."""
+def service_messages(
+    serialization: Serialization, definition: Service, *, without: Collection[str] = ()
+) -> dict[DispatchKey, GrpcMessages]:
+    """Build the codec of every method but those named in ``without``, and reject overloads indistinguishable on the wire."""
     result = {}
     signatures = set()
     for method in definition.methods:
+        if method.name in without:
+            continue
         key = method_key(definition, method.name, method)
         messages = grpc_messages(serialization, method)
         if not isinstance(key, str):
@@ -154,8 +158,6 @@ def method_codecs(
 
 # The other names peers give a format in a wrapper.
 _ALIASES = {"hessian2": "hessian4"}
-_INTEGER_BITS = {"int": 32, "java.lang.Integer": 32, "long": 64, "java.lang.Long": 64}
-_GENERIC_SIGNATURE = ("java.lang.String", "[Ljava.lang.String;", "[Ljava.lang.Object;")
 
 
 def wrapped_messages(serialization: JavaSerialization, method: Method, *, wire_name: str | None = None) -> GrpcMessages:
@@ -214,7 +216,7 @@ def wrapped_codec(
     For a request, check the signature when the peer sends one. Field 3
     of a response is the return type and does not select an overload.
     Both directions enforce the signed range of declared Java int and long
-    values, including their boxes and explicitly typed generic arguments.
+    values, as `dubbo.protocol.java.integer_check` does.
 
     Raises:
         TypeError: ``serialization`` cannot carry a type, or it has no Java type.
@@ -227,28 +229,10 @@ def wrapped_codec(
     except TypeError as error:
         raise TypeError(f"a wrapped value needs a Java type: {error}") from None
 
-    generic = request_method in ("$invoke", "$invokeAsync") and java_types == _GENERIC_SIGNATURE
-    check_range = generic or any(name in _INTEGER_BITS for name in java_types)
-
-    def check_integers(values: tuple[Any, ...], error: type[Exception]) -> None:
-        # Generic calls carry the target's parameter types beside its Object[].
-        if generic:
-            _, declared, arguments = values
-            if declared is None or arguments is None:
-                return
-        else:
-            declared, arguments = java_types, values
-
-        # Leave arity errors to the request codec or the generic dispatcher.
-        for declared_type, value in zip(declared, arguments, strict=False):
-            bits = _INTEGER_BITS.get(declared_type)
-            if bits and isinstance(value, int):
-                limit = 1 << (bits - 1)
-                if not -limit <= value < limit:
-                    raise error(f"value out of range for Java type {declared_type} (signed {bits}-bit integer)")
+    check_integers = integer_check(java_types, method=request_method)
 
     def encode(values: tuple[Any, ...]) -> bytes:
-        if check_range:
+        if check_integers is not None:
             check_integers(values, TypeError)
         arguments = [codec.encode((value,)) for codec, value in zip(codecs, values, strict=True)]
         return TripleRequestWrapper(
@@ -267,7 +251,7 @@ def wrapped_codec(
             raise ValueError(f"expected {len(codecs)} values, not {len(wrapper.args)}")
 
         values = tuple(codec.decode(argument)[0] for codec, argument in zip(codecs, wrapper.args, strict=True))
-        if check_range:
+        if check_integers is not None:
             check_integers(values, ValueError)
         return values
 

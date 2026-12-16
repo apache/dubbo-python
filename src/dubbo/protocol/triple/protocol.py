@@ -40,7 +40,7 @@ from dubbo.serialization import Serialization, get_serialization
 from dubbo.url import SSL_CONTEXT, TLS_KEY_PASSWORD, URL
 
 from .connection import TripleClient
-from .formats import provider_formats, with_default_serialization
+from .formats import provider_formats, selecting_methods, with_default_serialization
 from .invoker import TripleInvoker
 from .messages import GrpcMessages, service_messages
 from .server import TripleServer
@@ -127,7 +127,7 @@ class TripleProtocol(Protocol):
     async def refer(self, url: URL, definition: Service) -> Invoker:
         url = _with_port(select_serialization(url, definition, server=False))
         url = with_default_serialization(url, definition, server=False)
-        serialization, messages = self._get_codecs(url, definition)
+        serialization, messages = self._get_codecs(url, definition, selecting_methods(url, definition))
         connection = _connection_url(url)
         connections = await self._clients.connections(
             url,
@@ -150,8 +150,10 @@ class TripleProtocol(Protocol):
         finally:
             await self._clients.aclose()
 
-    def _get_codecs(self, url: URL, definition: Service) -> tuple[Serialization, Mapping[DispatchKey, GrpcMessages]]:
-        """Return the serialization ``url`` names and how each method of ``definition`` travels in it.
+    def _get_codecs(
+        self, url: URL, definition: Service, without: frozenset[str]
+    ) -> tuple[Serialization, Mapping[DispatchKey, GrpcMessages]]:
+        """Return the serialization ``url`` names and how each method of ``definition`` not named in ``without`` travels in it.
 
         Those of a shared serialization are made once; the others for each call.
 
@@ -159,11 +161,11 @@ class TripleProtocol(Protocol):
             ExtensionError: No serialization has that name.
             TypeError: The serialization cannot carry a method of ``definition``.
         """
-        key = (url.parameters.get(SERIALIZATION_KEY, DEFAULT_SERIALIZATION), definition)
+        key = (url.parameters.get(SERIALIZATION_KEY, DEFAULT_SERIALIZATION), definition, without)
 
         def make() -> tuple[Serialization, Mapping[DispatchKey, GrpcMessages]]:
             serialization = _serialization(url, definition)
-            return serialization, service_messages(serialization, definition)
+            return serialization, service_messages(serialization, definition, without=without)
 
         return self._codecs.get(key, make, lambda made: made[0].shared)
 

@@ -36,7 +36,6 @@ from dubbo.constants import (
     CORS_KEY,
     CORS_MAX_AGE_KEY,
     DISABLE_ACTIVE_MIGRATION_KEY,
-    ENABLE_PUSH_KEY,
     HEADER_TABLE_SIZE_KEY,
     HEALTH_ENABLED_KEY,
     HTTP3_ENABLED_KEY,
@@ -95,9 +94,8 @@ from dubbo.constants import (
     REST_SUFFIX_PATTERN_MATCH_KEY,
     REST_TRAILING_SLASH_MATCH_KEY,
     VERBOSE_KEY,
-    WINDOW_UPDATE_RATIO_KEY,
 )
-from dubbo.protocol.media import media_type, media_types
+from dubbo.protocol.media import media_types
 from dubbo.utils.converters import to_milliseconds
 from dubbo.utils.json import dump_json
 
@@ -407,20 +405,13 @@ class TripleConfig:
     a reference, to the consumer.
 
     Attributes:
-        content_type: Triple request media type. A call or method can override it.
         content_types: Triple media types accepted on this service, intersected with outer settings.
-        http_version: HTTP version for Triple calls. Only unary HTTP formats allow "1.1".
         max_body_size: Bytes per HTTP request body, defaulting to the
             receive message limit. Independent of gRPC message framing.
         max_response_body_size: Bytes per HTTP response body or gRPC
             response message, unlimited by default.
         max_send_message_size: Bytes per outgoing gRPC message, checked
             before and after compression. Defaults to unlimited.
-        enable_push: Advertise HTTP/2 push support to the server. Off by
-            default. Pushed responses have no RPC caller and are discarded.
-        window_update_ratio: Fraction of the initial HTTP/2 window consumed
-            before returning credit in batches. The engine can coalesce
-            updates. Leave unset to return each read immediately.
         header_table_size: Bytes for the HTTP/2 HPACK dynamic table.
         max_frame_size: HTTP/2 frame payload limit from 16384 to 16777215 bytes.
         max_header_size: HTTP/1 head limit in bytes, including the request line.
@@ -468,9 +459,7 @@ class TripleConfig:
         ValueError: A parameter is one that a field sets.
     """
 
-    content_type: str | None = attrs.field(default=None, converter=converters.optional(media_type))
     content_types: tuple[str, ...] | None = attrs.field(default=None, converter=converters.optional(media_types))
-    http_version: str | None = attrs.field(default=None, validator=validators.optional(validators.in_(("1.1", "2"))))
     max_body_size: int | None = attrs.field(default=None, validator=positive, metadata=url_parameter(MAX_BODY_SIZE_KEY))
     max_chunk_size: int | None = attrs.field(
         default=None, validator=positive, metadata=url_parameter(MAX_CHUNK_SIZE_KEY)
@@ -486,12 +475,6 @@ class TripleConfig:
     )
     max_send_message_size: int | None = attrs.field(
         default=None, validator=positive, metadata=url_parameter(MAX_SEND_MESSAGE_SIZE_KEY)
-    )
-    enable_push: bool | None = attrs.field(default=None, metadata=url_parameter(ENABLE_PUSH_KEY))
-    window_update_ratio: float | None = attrs.field(
-        default=None,
-        validator=validators.optional([validators.gt(0), validators.le(1)]),
-        metadata=url_parameter(WINDOW_UPDATE_RATIO_KEY),
     )
     header_table_size: int | None = attrs.field(
         default=None, validator=non_negative, metadata=url_parameter(HEADER_TABLE_SIZE_KEY)

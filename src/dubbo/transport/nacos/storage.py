@@ -49,32 +49,32 @@ def config_name(name: str) -> str:
 
 async def update_config(
     data_id: str,
-    read: Callable[[], Awaitable[tuple[str | None, str]]],
+    read: Callable[[], Awaitable[tuple[str | None, str] | None]],
     write: Callable[[str, str], Awaitable[bool]],
     change: Callable[[str | None], str],
 ) -> None:
     """Replace the content of ``data_id`` with ``change`` of it, as `NacosConfigClient.update` does.
 
     ``read`` returns the content, ``None`` if it does not exist, and the MD5
-    that a write of it expects. ``write`` writes the content if the stored
+    that a write of it expects. A declined read returns no pair and is retried.
+    ``write`` writes the content if the stored
     one still has the MD5, and returns whether it did; one that did not, or
     whose outcome is unknown, reads again.
 
     Raises:
-        NacosError: The writes kept failing for ten seconds.
+        NacosError: Reads or writes kept conflicting for ten seconds.
     """
     deadline = anyio.current_time() + _CAS_TIMEOUT
     wait = _CAS_FIRST_WAIT
     while True:
-        current, md5 = await read()
-        content = change(current)
-        if content == current:
-            return
+        result = await read()
+        if result is not None:
+            current, md5 = result
+            content = change(current)
+            if content == current or await write(content, md5):
+                return
 
-        if await write(content, md5):
-            return
-
-        # A write that did not land reads again after a pause, unless the pause would end past the deadline.
+        # A conflict or a declined read reads again after a pause, unless the pause would end past the deadline.
         pause = random.uniform(wait / 2, wait)
         if anyio.current_time() + pause > deadline:
             raise NacosError(f"cannot write {data_id}: it kept changing")
