@@ -32,4 +32,4 @@ get_type_hints(h2.H2Client.open_stream)
 assert "ngh2" not in sys.modules
 assert "dubbo.transport.http.h2.aio" not in sys.modules
 """
-    subprocess.run([sys.executable, "-c", script], check=True)
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=60)

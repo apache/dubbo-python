@@ -20,7 +20,6 @@ from contextlib import AsyncExitStack
 
 import anyio
 import pytest
-from v2.nacos import ConfigParam
 
 from dubbo.extension import ApplicationScope
 from dubbo.metadata import MetadataInfo
@@ -34,7 +33,7 @@ pytestmark = [pytest.mark.anyio, pytest.mark.nacos]
 
 
 @pytest.fixture
-async def storage(nacos):
+async def storage(nacos, write_nacos_config):
     app, interface = f"orders-{uuid.uuid4().hex}", f"org.example.Users{uuid.uuid4().hex}"
     async with ApplicationScope() as scope:
         url = URL.parse(f"nacos://{nacos}").replace(attributes={APPLICATION_SCOPE: scope})
@@ -44,7 +43,7 @@ async def storage(nacos):
 
         # The framework has no configuration deletion API.
         for data_id, group in ((app, "0"), (interface, "mapping")):
-            await client._connected().remove_config(ConfigParam(data_id=data_id, group=group))
+            await write_nacos_config(client, data_id, group, None)
 
 
 async def test_app_metadata_is_stored_under_its_application_and_revision(storage):
@@ -116,7 +115,7 @@ async def test_applications_that_map_one_new_interface_at_once_are_all_kept(naco
     assert set(comma_separated(await client.get(interface, "mapping") or "")) == set(apps)
 
 
-async def test_provider_definition_keys_retain_empty_version_and_group(storage):
+async def test_provider_definition_keys_retain_empty_version_and_group(storage, write_nacos_config):
     report, client, app, interface = storage
     key = f"{interface}:::provider:{app}"
     try:
@@ -129,4 +128,4 @@ async def test_provider_definition_keys_retain_empty_version_and_group(storage):
             while await client.get(key, "dubbo") != definition.content:
                 await anyio.sleep(0.1)
     finally:
-        await client._connected().remove_config(ConfigParam(data_id=key, group="dubbo"))
+        await write_nacos_config(client, key, "dubbo", None)

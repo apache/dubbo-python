@@ -19,7 +19,6 @@ import uuid
 
 import anyio
 import pytest
-from v2.nacos import ConfigParam
 
 from dubbo import Dubbo
 from dubbo.config import ConfigCenterConfig
@@ -32,7 +31,7 @@ pytestmark = [pytest.mark.anyio, pytest.mark.nacos]
 
 
 @pytest.fixture
-async def storage(nacos):
+async def storage(nacos, write_nacos_config):
     group = f"dubbo-test-{uuid.uuid4().hex}"
     async with ApplicationScope() as scope:
         url = URL.parse(f"nacos://{nacos}").replace(attributes={APPLICATION_SCOPE: scope})
@@ -42,7 +41,7 @@ async def storage(nacos):
 
         # The framework has no configuration deletion API.
         for key in ("dubbo.yaml", "rules"):
-            await client._connected().remove_config(ConfigParam(data_id=key, group=group))
+            await write_nacos_config(client, key, group, None)
 
 
 async def test_entries_are_read_and_watched_by_key_and_group(storage):
@@ -71,17 +70,17 @@ async def test_entries_are_read_and_watched_by_key_and_group(storage):
 
 
 @pytest.mark.parametrize("namespaced", [False, True], ids=["public", "namespace"])
-async def test_application_reads_its_configuration_from_nacos(nacos, namespaced):
+async def test_application_reads_its_configuration_from_nacos(nacos_url, write_nacos_config, namespaced):
     group = f"dubbo-test-{uuid.uuid4().hex}"
     namespace = f"dubbo-test-{uuid.uuid4().hex}" if namespaced else None
-    query = f"?namespace={namespace}" if namespace else ""
+    query = f"&namespace={namespace}" if namespace else ""
 
     async with ApplicationScope() as scope:
-        url = URL.parse(f"nacos://{nacos}{query}").replace(attributes={APPLICATION_SCOPE: scope})
+        url = URL.parse(f"{nacos_url}{query}").replace(attributes={APPLICATION_SCOPE: scope})
         client = await get_nacos_config_client(url)
         await client.update("dubbo.yaml", group, lambda _: "application: {name: from-nacos}")
         try:
-            center = ConfigCenterConfig(address=f"nacos://{nacos}", group=group, namespace=namespace)
+            center = ConfigCenterConfig(address=nacos_url, group=group, namespace=namespace)
             with anyio.fail_after(30):
                 # The server may take a moment to serve what was just written.
                 while True:
@@ -89,4 +88,4 @@ async def test_application_reads_its_configuration_from_nacos(nacos, namespaced)
                         if app.config.application.name == "from-nacos":
                             break
         finally:
-            await client._connected().remove_config(ConfigParam(data_id="dubbo.yaml", group=group))
+            await write_nacos_config(client, "dubbo.yaml", group, None)

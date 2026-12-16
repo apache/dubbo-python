@@ -23,11 +23,9 @@ from typing import Any
 
 import anyio
 import pytest
-from v2.nacos import ConfigParam
 
 from dubbo.extension import ApplicationScope
 from dubbo.transport.nacos import NacosError, NacosInstance, get_nacos_config_client, get_nacos_naming_client
-from dubbo.transport.nacos.sdk.config import SdkNacosConfigClient
 from dubbo.url import APPLICATION_SCOPE, URL
 
 pytestmark = [
@@ -45,15 +43,14 @@ _RECONNECTION = 60
 
 
 @asynccontextmanager
-async def _clients(get_client: Callable[[URL], Any], *addresses: str) -> AsyncGenerator[list[Any]]:
-    """Yield a client of each address, of an application of its own, so that each has its own connection."""
+async def _clients(get_client: Callable[[URL], Any], name: str, *addresses: str) -> AsyncGenerator[list[Any]]:
+    """Yield a client named ``name`` of each address, of an application of its own, so that each has its own connection."""
     async with AsyncExitStack() as stack:
         clients = []
         for address in addresses:
             scope = await stack.enter_async_context(ApplicationScope())
-            clients.append(
-                await get_client(URL.parse(f"nacos://{address}").replace(attributes={APPLICATION_SCOPE: scope}))
-            )
+            url = URL.parse(f"nacos://{address}?client={name}").replace(attributes={APPLICATION_SCOPE: scope})
+            clients.append(await get_client(url))
         yield clients
 
 
@@ -66,11 +63,11 @@ async def _until(values: AsyncIterator[Any], expected: Callable[[Any], bool], se
 
 
 async def test_a_config_watch_and_its_client_keep_working_after_the_connection_is_lost_and_found_again(
-    nacos, nacos_proxy
+    nacos, nacos_client, nacos_proxy, write_nacos_config
 ):
     data_id, group = f"test-{uuid.uuid4().hex}", "dubbo-test"
 
-    async with _clients(get_nacos_config_client, nacos_proxy.address, nacos) as [through_proxy, direct]:
+    async with _clients(get_nacos_config_client, nacos_client, nacos_proxy.address, nacos) as [through_proxy, direct]:
         await direct.update(data_id, group, lambda content: "first")
         async with through_proxy.watch(data_id, group) as contents:
             await _until(contents, lambda content: content == "first")
@@ -98,19 +95,18 @@ async def test_a_config_watch_and_its_client_keep_working_after_the_connection_i
                         await anyio.sleep(0.2)
             await _until(contents, lambda content: content == "third, fourth")
 
-        assert isinstance(direct, SdkNacosConfigClient)
-        await direct._connected().remove_config(ConfigParam(data_id=data_id, group=group))
+        await write_nacos_config(direct, data_id, group, None)
 
 
 async def test_an_instance_and_its_watch_stay_registered_after_the_connection_is_lost_and_found_again(
-    nacos, nacos_proxy
+    nacos, nacos_client, nacos_proxy
 ):
     service, group = f"providers:test.Nacos{uuid.uuid4().hex}::", "dubbo-test"
     mine = NacosInstance(host="10.9.9.9", port=1, metadata={"side": "provider"})
     other = NacosInstance(host="10.9.9.9", port=2)
 
     async with (
-        _clients(get_nacos_naming_client, nacos_proxy.address, nacos) as [through_proxy, direct],
+        _clients(get_nacos_naming_client, nacos_client, nacos_proxy.address, nacos) as [through_proxy, direct],
         direct.watch(service, group) as seen_by_others,
         through_proxy.watch(service, group) as seen_by_it,
         through_proxy.keep_registered(service, group, mine),
