@@ -49,7 +49,6 @@ _PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 # Tries at an ephemeral port that is free for TCP but taken for UDP.
 _BIND_ATTEMPTS = 8
 # The errors of a UDP port that is taken, or that Windows reserves (an excluded port range, reported as forbidden).
-_PORT_TAKEN = frozenset({errno.EADDRINUSE, errno.EACCES})
 _H3_PREFIX = f"{HTTP3_KEY}."
 
 
@@ -94,8 +93,7 @@ class AioHttpServer(HttpServer):
         self._keep_alive = url.get_parameter(KEEP_ALIVE_KEY, boolean, None)
         self._host = url.host
         self._port = url.port
-        shared = url.attributes.get(SHARED_PORT)
-        self._shared = shared if isinstance(shared, SharedPort) else None
+        self._shared = cast(SharedPort | None, url.attributes.get(SHARED_PORT))
         self._accepts = url.get_parameter(ACCEPTS_KEY, int, 0)
         if self._accepts < 0:
             raise ValueError("accepts must be non-negative")
@@ -219,7 +217,9 @@ class AioHttpServer(HttpServer):
                 return
             except OSError as error:
                 await self._release_bound()
-                if error.errno not in _PORT_TAKEN or attempt == attempts:
+                # A port reserved for UDP, as Windows reserves ranges, is refused as a PermissionError: EACCES, or
+                # WSAEACCES on Windows.
+                if not (error.errno == errno.EADDRINUSE or isinstance(error, PermissionError)) or attempt == attempts:
                     raise
 
     def _advertise_h3(self) -> None:

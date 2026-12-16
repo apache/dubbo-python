@@ -34,6 +34,7 @@ from dubbo.protocol.dubbo.body import (
     to_attachments,
 )
 from dubbo.protocol.dubbo.invoker import DubboServiceMessages
+from dubbo.protocol.generic import GENERIC_INVOKE
 from dubbo.rpc.definition import Service
 from dubbo.serialization.hessian2 import Hessian2Serialization
 from dubbo.url import URL
@@ -127,6 +128,44 @@ def test_attachments_that_are_no_map_of_text_are_rejected() -> None:
 
     with pytest.raises(ValueError, match="expected dict"):
         _codec().read_arguments(reader)
+
+
+COUNT = Method(name="count", request=(Parameter(name="limit", type=int),), response=int)
+
+
+@pytest.mark.parametrize("value", [-(2**31) - 1, 2**31], ids=["below", "above"])
+def test_an_integer_out_of_the_range_of_its_java_type_is_refused_in_requests_and_responses(value: int) -> None:
+    codec = _codec(COUNT)
+    message = r"out of range for Java type int \(signed 32-bit integer\)"
+    sent = SERIALIZATION.reader(_encode("2.0.2", "com.example.UserService", "1.0", "count", "I", value, {}))
+    read_request_head(sent)
+
+    with pytest.raises(ValueError, match=message):
+        codec.encode_request((value,), {})
+    with pytest.raises(ValueError, match=message):
+        codec.read_arguments(sent)
+    with pytest.raises(TypeError, match=message):
+        codec.encode_value(value, None)
+    with pytest.raises(ValueError, match=message):
+        codec.decode_response(_encode(1, value))
+
+
+def test_integers_at_the_ends_of_the_range_of_their_java_type_travel() -> None:
+    codec = _codec(COUNT)
+
+    for value in (-(2**31), 2**31 - 1):
+        reader = SERIALIZATION.reader(codec.encode_request((value,), {}))
+        read_request_head(reader)
+        assert codec.read_arguments(reader) == ((value,), {})
+        assert codec.decode_response(codec.encode_value(value, None)).value == value
+
+
+def test_a_generic_call_checks_its_arguments_against_the_parameter_types_it_names() -> None:
+    codec = _codec(GENERIC_INVOKE)
+
+    assert codec.encode_request(("count", ("long",), (2**31,)), {})
+    with pytest.raises(ValueError, match=r"out of range for Java type int"):
+        codec.encode_request(("count", ("int",), (2**31,)), {})
 
 
 @pytest.mark.parametrize("attachments", [None, {"dubbo": "2.0.2"}])

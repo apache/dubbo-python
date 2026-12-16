@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import dataclasses
 import ssl
 import typing
 from importlib import metadata
@@ -38,6 +39,35 @@ pytestmark = pytest.mark.anyio
 @dubbo.service("test.Echo")
 class _Echo(typing.Protocol):
     async def say(self, request: StringValue) -> StringValue: ...
+
+
+@dataclasses.dataclass
+class _Note:
+    text: str
+
+
+@dubbo.service("test.Mixed")
+class _Mixed(typing.Protocol):
+    async def note(self, request: _Note) -> _Note: ...
+
+    async def say(self, request: StringValue) -> StringValue: ...
+
+
+async def test_a_reference_takes_a_method_that_only_the_content_type_it_names_can_carry(clients, client_url):
+    url = client_url.update_parameters({"note.tri.content-type": "application/json"})
+
+    async with TripleProtocol() as protocol:
+        invoker = await protocol.refer(url, dubbo.get_definition(_Mixed))
+
+        assert "serialization" not in invoker.url.parameters
+
+
+async def test_a_reference_still_refuses_a_method_its_default_serialization_cannot_carry(clients, client_url):
+    url = client_url.update_parameters({"say.tri.content-type": "application/json"})
+
+    async with TripleProtocol() as protocol:
+        with pytest.raises(TypeError, match="_Note"):
+            await protocol.refer(url, dubbo.get_definition(_Mixed))
 
 
 async def test_a_reference_passes_transport_parameters_to_its_client(clients, client_url):

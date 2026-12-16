@@ -35,9 +35,6 @@ from .conftest import EchoImpl
 
 pytestmark = pytest.mark.anyio
 
-# grpcio calls through threads of its own and keeps its deadlines on the real clock.
-_grpcio = pytest.mark.real_clock
-
 
 async def test_unary_carries_attachments_both_ways(echo) -> None:
     with dubbo.outgoing({"Tenant": "t1"}) as call:
@@ -233,7 +230,7 @@ async def test_a_stream_without_messages_ends_at_once(echo) -> None:
         assert [event async for event in events] == []
 
 
-async def test_the_deadline_reaches_the_server(echo, impl) -> None:
+async def test_the_deadline_reaches_the_server(echo, impl, on_time) -> None:
     start = anyio.current_time()
     with pytest.raises(TimeoutError), anyio.fail_after(0.2):
         await echo.say(StringValue(value="sleep"))
@@ -241,7 +238,7 @@ async def test_the_deadline_reaches_the_server(echo, impl) -> None:
     with anyio.fail_after(5):
         await impl.cancelled.wait()
     # The handler ran within the deadline the caller sent, not only until the caller left.
-    assert impl.deadline - start == pytest.approx(0.2, abs=0.01)
+    on_time(impl.deadline - start, 0.2)
 
 
 async def test_a_call_that_its_provider_ends_at_its_deadline_ends_at_the_deadline_of_its_caller(
@@ -257,15 +254,16 @@ async def test_a_call_that_its_provider_ends_at_its_deadline_ends_at_the_deadlin
         await timed.say(StringValue(value="early"))
 
 
-async def test_a_deadline_that_its_provider_reached_long_before_the_caller_ends_the_call_at_once(echo) -> None:
+async def test_a_deadline_that_its_provider_reached_long_before_the_caller_ends_the_call_at_once(echo, on_time) -> None:
     start = anyio.current_time()
 
     with anyio.fail_after(5), pytest.raises(RpcError, match="the inventory did not answer in time"):
         await echo.say(StringValue(value="expired"))
 
-    assert anyio.current_time() == start
+    on_time(anyio.current_time() - start, 0)
 
 
+@pytest.mark.memory_network
 async def test_a_stream_takes_the_deadline_of_its_caller(echo, impl) -> None:
     start = anyio.current_time()
     with anyio.fail_after(5):
@@ -274,7 +272,7 @@ async def test_a_stream_takes_the_deadline_of_its_caller(echo, impl) -> None:
             assert await chat.receive() == StringValue(value="Q")
             await chat.end()
 
-    assert impl.deadline - start == pytest.approx(5, abs=0.01)
+    assert impl.deadline - start == pytest.approx(5)
 
 
 async def test_a_unary_call_ends_after_the_timeout_of_its_method(protocol: TripleProtocol, impl, export, refer) -> None:
@@ -288,8 +286,6 @@ async def test_a_unary_call_ends_after_the_timeout_of_its_method(protocol: Tripl
         await impl.cancelled.wait()
 
 
-# Windows refuses the connection after its own retries, in real time.
-@pytest.mark.real_clock
 async def test_an_invoker_is_unavailable_after_it_fails_to_connect(protocol: TripleProtocol, echo_contract) -> None:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -305,8 +301,6 @@ async def test_an_invoker_is_unavailable_after_it_fails_to_connect(protocol: Tri
     assert not invoker.available
 
 
-# Windows refuses the connection after its own retries, in real time.
-@pytest.mark.real_clock
 @pytest.mark.parametrize("call", ["count", "join"], ids=["server-stream", "client-stream"])
 async def test_a_streaming_call_that_fails_to_open_leaves_no_running_call_behind(
     protocol: TripleProtocol, echo_contract, call
@@ -400,7 +394,6 @@ async def _grpc_echo(protocol: TripleProtocol, port: int, echo_contract, query: 
     return proxy(echo_contract, (await protocol.refer(url, dubbo.get_definition(echo_contract))).invoke)
 
 
-@_grpcio
 async def test_a_triple_unary_call_to_grpcio_carries_attachments_group_and_deadline(protocol, echo_contract, grpc_peer):
     port, seen = grpc_peer
     echo = await _grpc_echo(protocol, port, echo_contract, "?group=g")
@@ -413,7 +406,6 @@ async def test_a_triple_unary_call_to_grpcio_carries_attachments_group_and_deadl
     assert 0 < seen["time_remaining"] <= 5
 
 
-@_grpcio
 async def test_triple_calls_a_grpcio_server_stream(protocol, echo_contract, grpc_peer):
     port, _seen = grpc_peer
     echo = await _grpc_echo(protocol, port, echo_contract)
@@ -422,7 +414,6 @@ async def test_triple_calls_a_grpcio_server_stream(protocol, echo_contract, grpc
         assert [event.value async for event in events] == ["0", "1", "2"]
 
 
-@_grpcio
 async def test_triple_calls_a_grpcio_client_stream(protocol, echo_contract, grpc_peer):
     port, _seen = grpc_peer
     echo = await _grpc_echo(protocol, port, echo_contract)
@@ -434,7 +425,6 @@ async def test_triple_calls_a_grpcio_client_stream(protocol, echo_contract, grpc
         assert await upload.receive() == StringValue(value="a,b")
 
 
-@_grpcio
 async def test_triple_calls_a_grpcio_bidi_stream(protocol, echo_contract, grpc_peer):
     port, _seen = grpc_peer
     echo = await _grpc_echo(protocol, port, echo_contract)
@@ -446,7 +436,6 @@ async def test_triple_calls_a_grpcio_bidi_stream(protocol, echo_contract, grpc_p
         assert [answer async for answer in chat] == []
 
 
-@_grpcio
 async def test_triple_preserves_a_grpcio_error_status_and_message(protocol, echo_contract, grpc_peer):
     port, _seen = grpc_peer
     echo = await _grpc_echo(protocol, port, echo_contract)
@@ -457,7 +446,6 @@ async def test_triple_preserves_a_grpcio_error_status_and_message(protocol, echo
     assert (raised.value.status, raised.value.message) == (Status.PERMISSION_DENIED, "失败 100%")
 
 
-@_grpcio
 async def test_triple_preserves_grpcio_error_details(protocol, echo_contract, grpc_peer):
     port, _seen = grpc_peer
     echo = await _grpc_echo(protocol, port, echo_contract)

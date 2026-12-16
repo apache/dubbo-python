@@ -17,6 +17,7 @@
 
 """Call one replica of each service group and combine the successful replies."""
 
+import logging
 import typing
 from collections.abc import Sequence
 from typing import Any
@@ -33,6 +34,8 @@ from .base import BaseCluster
 from .loadbalance.base import PerSequence
 
 __all__ = ["MergeableCluster", "Merger"]
+
+_logger = logging.getLogger(__name__)
 
 
 @extension_point("apache_dubbo.merger")
@@ -78,8 +81,8 @@ class MergeableCluster(BaseCluster):
 
     Calls without a merger and streaming calls go to one provider. The
     default merger combines like collections. Later groups win duplicate
-    map keys. A failed group contributes no value. As in Java, when every
-    group returns an error the merged value is null.
+    map keys. A failed group is logged and contributes no value. As in
+    Java, when every group returns an error the merged value is null.
     """
 
     def _configure(self, url: URL) -> None:
@@ -99,7 +102,18 @@ class MergeableCluster(BaseCluster):
             return await self._select(groups[group], invocation).invoke(invocation)
 
         results = await map_limited(groups, call, len(groups))
-        values = [result.value for result in results if result.error is None]
+        values = []
+        for group, result in zip(groups, results, strict=True):
+            if result.error is None:
+                values.append(result.value)
+            else:
+                _logger.warning(
+                    "Calling %s.%s in the group %r failed; the merged result leaves it out",
+                    invocation.interface,
+                    invocation.method,
+                    group,
+                    exc_info=result.error,
+                )
         if len(values) <= 1:
             return Result(value=values[0] if values else None)
         try:

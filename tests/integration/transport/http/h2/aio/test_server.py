@@ -367,6 +367,7 @@ async def test_server_close_cancels_handlers_still_running_after_the_grace_perio
     assert not server._h2_connections.connections
 
 
+@pytest.mark.memory_network
 async def test_tls_server_bounds_a_stalled_handshake(server_tls, h2_url) -> None:
     async def handler(stream) -> None:
         raise AssertionError("TLS never reached HTTP/2")
@@ -375,9 +376,11 @@ async def test_tls_server_bounds_a_stalled_handshake(server_tls, h2_url) -> None
     async with server:
         host, port = server.address
         async with await anyio.connect_tcp(host, port) as raw_stream:
+            started = anyio.current_time()
             # The server stays open, so only the handshake timeout ends the connection.
-            with anyio.fail_after(5), pytest.raises(anyio.EndOfStream):
+            with pytest.raises(anyio.EndOfStream):
                 await raw_stream.receive()
+            assert anyio.current_time() - started == pytest.approx(0.05)
 
         assert not server._h2_connections.connections
 
@@ -507,7 +510,7 @@ async def test_cancelling_the_server_owner_closes_its_connections(request_header
     assert not server._h2_connections.connections
 
 
-async def test_a_task_cancelled_while_it_holds_the_server_stops_it_at_once(request_headers, h2_url) -> None:
+async def test_a_task_cancelled_while_it_holds_the_server_stops_it_at_once(request_headers, h2_url, on_time) -> None:
     started = anyio.Event()
 
     async def handler(stream) -> None:
@@ -534,7 +537,7 @@ async def test_a_task_cancelled_while_it_holds_the_server_stops_it_at_once(reque
             await task
 
     # A graceful close would wait three seconds for the handler.
-    assert anyio.current_time() == stopping
+    on_time(anyio.current_time() - stopping, 0)
 
 
 def _frame(kind: int, flags: int, stream_id: int, payload: bytes = b"") -> bytes:

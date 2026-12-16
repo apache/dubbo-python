@@ -83,8 +83,12 @@ def positive_milliseconds(value: str) -> float:
 
 
 def to_milliseconds(seconds: float) -> str:
-    """Convert seconds to whole milliseconds, rounded up so a positive time never becomes ``0``."""
-    return str(math.ceil(seconds * 1000))
+    """Convert seconds to whole milliseconds, rounded up so a positive time never becomes ``0``.
+
+    What is below a nanosecond is the error of the float arithmetic that computed ``seconds``, such as a deadline
+    less the time, and is dropped before rounding up.
+    """
+    return str(math.ceil(round(seconds * 1000, 6)))
 
 
 def comma_separated(value: str) -> tuple[str, ...]:

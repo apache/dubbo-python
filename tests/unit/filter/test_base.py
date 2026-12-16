@@ -194,3 +194,28 @@ async def test_named_filters_cannot_short_circuit_authentication_or_capacity(
     assert isinstance(filters[0], TokenFilter)
     assert any(isinstance(f, AccessLogFilter) for f in filters) == ("-default" not in names)
     assert (await chain_filters(ending(Result()), filters).invoke(call())).error.status.name == "PERMISSION_DENIED"
+
+
+@pytest.mark.parametrize(
+    ("side", "parameters", "expected"),
+    [
+        ("service", {"accesslog": "true", "token": "s", "service.filter": "-accesslog"}, [TokenFilter]),
+        ("service", {"accesslog": "true", "token": "s", "service.filter": "-token"}, [AccessLogFilter, TokenFilter]),
+        ("service", {"accesslog": "true", "executes": "1", "service.filter": "-default"}, [ExecutesFilter]),
+        ("attempt", {"deprecated": "true", "actives": "1", "reference.attempt-filter": "-deprecated"}, [ActivesFilter]),
+        (
+            "attempt",
+            {"deprecated": "true", "actives": "1", "reference.attempt-filter": "-actives"},
+            [DeprecatedFilter, ActivesFilter],
+        ),
+    ],
+    ids=["-accesslog", "-token", "service -default", "-deprecated", "-actives"],
+)
+def test_a_minus_name_removes_a_filter_a_setting_adds_unless_it_authenticates_or_limits(
+    side, parameters, expected, url
+):
+    configured = url.update_parameters(parameters)
+
+    filters = create_service_filters(configured) if side == "service" else create_attempt_filters(configured)
+
+    assert [type(f) for f in filters] == expected

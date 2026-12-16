@@ -18,11 +18,9 @@
 """TLS for the transports, configured by the parameters of a URL."""
 
 import ssl
-import typing
 from collections.abc import Sequence
-from contextlib import AbstractAsyncContextManager
+from typing import cast
 
-from dubbo.config import TLSConfig
 from dubbo.constants import (
     CA_CERT_FILE_KEY,
     SSL_ENABLED_KEY,
@@ -30,13 +28,11 @@ from dubbo.constants import (
     TLS_KEY_FILE_KEY,
     TLS_SERVER_NAME_KEY,
 )
-from dubbo.extension import extension_point
 from dubbo.url import SSL_CONTEXT, TLS_KEY_PASSWORD, URL, KeyPassword
 from dubbo.utils.converters import boolean, milliseconds
 
 __all__ = [
     "TLS_KEYS",
-    "CertificateProvider",
     "get_ssl_context",
     "key_password",
     "server_hostname",
@@ -50,26 +46,10 @@ _DEFAULT_SSL_HANDSHAKE_TIMEOUT = 10.0  # Seconds.
 TLS_KEYS = (SSL_ENABLED_KEY, CA_CERT_FILE_KEY, TLS_CERT_FILE_KEY, TLS_KEY_FILE_KEY, TLS_SERVER_NAME_KEY)
 
 
-@extension_point("apache_dubbo.cert_provider")
-class CertificateProvider(typing.Protocol):
-    """Provide workload certificates before the application opens its RPC endpoints.
-
-    Install a class with a no-argument constructor. The provider owns the
-    issuer protocol, token and trust policy. Its context may refresh the
-    certificate chains on live SSL contexts for subsequent TCP handshakes.
-    Returned TLS settings must contain concrete material and cannot delegate
-    to another provider. The context closes after the RPC endpoints.
-    """
-
-    def open(self, config: TLSConfig) -> AbstractAsyncContextManager[TLSConfig]:
-        """Yield the resolved TLS settings and keep their resources alive."""
-        ...
-
-
 def key_password(url: URL) -> str:
     """Return the local key password or an empty one to prevent interactive prompts."""
-    secret = url.attributes.get(TLS_KEY_PASSWORD)
-    return secret.value if isinstance(secret, KeyPassword) else ""
+    secret = cast(KeyPassword | None, url.attributes.get(TLS_KEY_PASSWORD))
+    return "" if secret is None else secret.value
 
 
 def get_ssl_context(url: URL, *, server: bool, alpn: Sequence[str] = ()) -> ssl.SSLContext | None:

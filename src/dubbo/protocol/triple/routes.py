@@ -25,7 +25,7 @@ import attrs
 from multidict import MultiDict
 
 from dubbo.protocol.generic import builtin_methods
-from dubbo.protocol.media import PROTO
+from dubbo.protocol.media import PROTO, WRAPPERS
 from dubbo.protocol.served import ServedService
 from dubbo.rpc.context import serving
 from dubbo.rpc.definition import Method, Service, method_key
@@ -39,6 +39,9 @@ from .messages import GrpcMessages, WrappedCodec, grpc_messages, service_message
 __all__ = ["MethodKey", "RequestKey", "ServedMethod", "by_request", "invoke", "served_methods"]
 
 _logger = logging.getLogger(__name__)
+
+# The content types whose values travel in the serialization of the service.
+_OF_THE_SERIALIZATION = frozenset((PROTO, *WRAPPERS))
 
 # A method is served under its path and the group and version of its service.
 MethodKey = tuple[bytes, bytes, bytes]
@@ -87,15 +90,21 @@ def served_methods(
     In a format of Java objects, the service also serves the
     `dubbo.protocol.generic.builtin_methods`.
 
+    A method whose content types in ``formats`` all carry their own
+    codecs, such as JSON, is served in those alone, whatever
+    ``serialization`` can carry.
+
     Raises:
         TypeError: ``serialization`` cannot carry a method.
     """
     group, version = service.group.encode(), service.version.encode()
 
     invoke = service.invoker.invoke
-    codecs = service_messages(serialization, definition)
-    methods: list[tuple[Method, Invoke, GrpcMessages]] = [
-        (method, invoke, codecs[method_key(definition, method.name, method)]) for method in definition.methods
+    # 1. The methods whose content types all carry their own codecs travel in those, never in the serialization.
+    own = {name for name, media in (formats or {}).items() if not media & _OF_THE_SERIALIZATION}
+    codecs = service_messages(serialization, definition, without=own)
+    methods: list[tuple[Method, Invoke, GrpcMessages | None]] = [
+        (method, invoke, codecs.get(method_key(definition, method.name, method))) for method in definition.methods
     ]
     if isinstance(serialization, JavaSerialization):
         # Generic requests are legacy +proto Wrappers. Restrict their targets too,
@@ -113,12 +122,18 @@ def served_methods(
 
     served: dict[MethodKey, ServedMethod] = {}
     overloads: dict[str, dict[tuple[str, ...], ServedMethod]] = {}
-    for method, serve, messages in methods:
+    # 2. Each method is served under its paths.
+    for method, serve, default in methods:
         path = f"/{service.path}/{method.name}".encode()
         selected = None
         if formats and method.name in formats:
             assert url is not None
             selected = {name: messages_for(url, method, name) for name in formats[method.name]}
+        messages = default
+        if messages is None:
+            # No request finds the method without one of its content types, which then gives the codecs.
+            assert selected is not None
+            messages = selected[min(selected)]
         route = ServedMethod(
             formats=selected,
             legacy=messages if selected and isinstance(messages.request, WrappedCodec) else None,

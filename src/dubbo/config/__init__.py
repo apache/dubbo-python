@@ -27,7 +27,6 @@ from .models import (
     DubboProtocolConfig,
     MetadataReportConfig,
     MethodConfig,
-    MetricsConfig,
     ProtocolConfig,
     ProviderConfig,
     ReferenceConfig,
@@ -35,7 +34,6 @@ from .models import (
     ServiceConfig,
     ShutdownConfig,
     TLSConfig,
-    TracingConfig,
 )
 from .parsers import ConfigParser
 from .triple import CorsConfig, Http3Config, OpenAPIConfig, RestConfig, TripleConfig
@@ -56,7 +54,6 @@ __all__ = [
     "MetadataReportConfig",
     "MetadataType",
     "MethodConfig",
-    "MetricsConfig",
     "OpenAPIConfig",
     "ProtocolConfig",
     "ProviderConfig",
@@ -67,6 +64,5 @@ __all__ = [
     "ServiceConfig",
     "ShutdownConfig",
     "TLSConfig",
-    "TracingConfig",
     "TripleConfig",
 ]

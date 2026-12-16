@@ -25,7 +25,7 @@ import pytest
 from google.protobuf.wrappers_pb2 import StringValue
 
 import dubbo
-from dubbo import Dubbo
+from dubbo import Dubbo, RpcError, Status
 from dubbo.config import (
     ApplicationConfig,
     ConfigError,
@@ -36,10 +36,12 @@ from dubbo.config import (
     ProviderConfig,
     ReferenceConfig,
     ServiceConfig,
+    ShutdownConfig,
 )
 from dubbo.config_center import ConfigCenter
 from dubbo.extension import ExtensionError, extensions
-from dubbo.protocol import Exporter, Listener, Protocol
+from dubbo.filter import Filter
+from dubbo.protocol import Exporter, Protocol
 from dubbo.rpc.context import serving
 from dubbo.rpc.invocation import Invoker
 
@@ -98,6 +100,29 @@ class UserService(typing.Protocol):
 class UserServiceImpl(UserService):
     async def get_user(self, id: StringValue) -> StringValue:
         return StringValue(value="user " + id.value)
+
+
+class Holding(UserService):
+    """Answers with its prefix, holding the calls for the id ``hold`` until ``release`` is set."""
+
+    def __init__(self, prefix: str, entered: anyio.Event, release: anyio.Event) -> None:
+        self._prefix = prefix
+        self._entered = entered
+        self._release = release
+
+    async def get_user(self, id: StringValue) -> StringValue:
+        if id.value == "hold":
+            self._entered.set()
+            await self._release.wait()
+        return StringValue(value=f"{self._prefix} {id.value}")
+
+
+class Prefixed(UserService):
+    def __init__(self, prefix: str) -> None:
+        self._prefix = prefix
+
+    async def get_user(self, id: StringValue) -> StringValue:
+        return StringValue(value=f"{self._prefix} {id.value}")
 
 
 def test_a_service_is_exported_once():
@@ -686,53 +711,9 @@ async def test_a_url_and_a_config_without_urls_agree_in_either_order(memory_prot
         assert await users.get_user(StringValue(value="7")) == StringValue(value="user 7")
 
 
-@pytest.mark.parametrize("fail", [False, True])
-async def test_export_and_provider_listeners_close_in_reverse_order_on_exit_and_startup_failure(memory_protocol, fail):
-    events = []
-
-    class Watch:
-        def __init__(self, url):
-            self.name = self.__class__.__name__
-            assert url.path == "com.example.UserService"
-
-        async def opened(self):
-            events.append("+" + self.name)
-            if self.name == "Local" and fail:
-                raise RuntimeError("opening listener")
-
-        async def closed(self):
-            events.append("-" + self.name)
-
-    class Local(Watch):
-        pass
-
-    class Client(Watch):
-        pass
-
-    for cls in (Watch, Local, Client):
-        extensions.register(Listener, cls.__name__, cls)
-    app = Dubbo(
-        APP,
-        env_prefix=None,
-        protocols={"memory": ProtocolConfig(name="memory")},
-        provider=ProviderConfig(listeners=("Watch",)),
-        consumer=ConsumerConfig(listeners=("Client",)),
-    )
-    app.export(UserServiceImpl(), config=ServiceConfig(listeners=("Local",)))
-    app.refer(UserService, url="memory://local:1")
-    if fail:
-        with pytest.raises(RuntimeError, match="opening listener"):
-            await app.__aenter__()
-        assert events == ["+Client", "+Watch", "+Local", "-Watch", "-Client"]
-    else:
-        async with app:
-            assert events == ["+Client", "+Watch", "+Local"]
-        assert events == ["+Client", "+Watch", "+Local", "-Local", "-Watch", "-Client"]
-
-
 @pytest.mark.parametrize("phase", ["refer", "export"])
 @pytest.mark.parametrize("fail", [False, True])
-async def test_parallel_startup_limits_work_and_closes_every_open_listener(phase, fail, memory_protocol):
+async def test_parallel_startup_limits_work_and_closes_every_one_opened(phase, fail, isolated_extensions):
     active = peak = 0
     opened = []
     closed = []
@@ -742,35 +723,47 @@ async def test_parallel_startup_limits_work_and_closes_every_open_listener(phase
         env_prefix=None,
     )
 
-    class Hold:
-        def __init__(self, url):
-            self.version = url.parameters["version"]
+    async def open_(url):
+        nonlocal active, peak
+        active += 1
+        peak = max(active, peak)
+        try:
+            assert not app.ready
+            await anyio.sleep(0.1)
+            if fail and url.parameters["version"] == "3":
+                raise ValueError("cannot open 3")
+            opened.append(url.parameters["version"])
+        finally:
+            active -= 1
 
-        async def opened(self):
-            nonlocal active, peak
-            active += 1
-            peak = max(active, peak)
-            try:
-                assert not app.ready
-                await anyio.sleep(0.1)
-                if fail and self.version == "3":
-                    raise ValueError("cannot open 3")
-                opened.append(self.version)
-            finally:
-                active -= 1
+    class Closing(_Exporter):
+        async def aclose(self):
+            closed.append(self.url.parameters["version"])
+            await super().aclose()
 
-        async def closed(self):
-            closed.append(self.version)
+    class ClosingReference(_Reference):
+        async def aclose(self):
+            closed.append(self.url.parameters["version"])
 
-    extensions.register(Listener, "hold", Hold)
+    class Slow(_Protocol):
+        async def export(self, url, definition, invoker):
+            await open_(url)
+            self.services[definition.interface] = invoker
+            return Closing(url, self.services)
+
+        async def refer(self, url, definition):
+            await open_(url)
+            return ClosingReference(self, url)
+
+    extensions.register(Protocol, "memory", Slow)
     for version in ("1", "2", "3", "4"):
         contract = dubbo.service(f"sample.Users{version}")(
             type(f"Users{version}", (), {"get_user": UserServiceImpl.get_user})
         )
         if phase == "refer":
-            app.refer(contract, url="memory://local:1", config=ReferenceConfig(version=version, listeners=("hold",)))
+            app.refer(contract, url="memory://local:1", config=ReferenceConfig(version=version))
         else:
-            app.export(contract(), config=ServiceConfig(version=version, listeners=("hold",)))
+            app.export(contract(), config=ServiceConfig(version=version))
     if fail:
         with pytest.raises((ConfigError, ValueError), match="cannot open 3"):
             async with app:
@@ -785,3 +778,152 @@ async def test_parallel_startup_limits_work_and_closes_every_open_listener(phase
     assert active == 0
     assert sorted(closed) == sorted(opened)
     assert not app.running
+
+
+@pytest.mark.parametrize(
+    ("concurrency", "init"),
+    [(1, True), (2, True), (1, False)],
+    ids=["one at a time", "two at once", "on the first call"],
+)
+async def test_every_reference_closes_however_it_opened(concurrency, init, isolated_extensions):
+    closed = []
+
+    class ClosingReference(_Reference):
+        async def aclose(self):
+            closed.append(self.url.path)
+
+    class Tracking(_Protocol):
+        async def refer(self, url, definition):
+            return ClosingReference(self, url)
+
+    extensions.register(Protocol, "memory", Tracking)
+    app = Dubbo(
+        application=ApplicationConfig(name="orders", refer_concurrency=concurrency),
+        protocols={"memory": ProtocolConfig(name="memory")},
+        consumer=ConsumerConfig(init=init, ssl_enabled=False),
+        env_prefix=None,
+    )
+    users = []
+    for name in ("sample.A", "sample.B"):
+        contract = dubbo.service(name)(type(name[-1], (), {"get_user": UserServiceImpl.get_user}))
+        app.export(contract())
+        users.append(app.refer(contract, url="memory://local:1"))
+
+    async with app:
+        for service in users:
+            await service.get_user(StringValue(value="alice"))
+
+    assert sorted(closed) == ["sample.A", "sample.B"]
+
+
+async def test_local_unary_calls_use_the_two_filter_chains_without_opening_a_socket(isolated_extensions):
+    events = []
+
+    class Observe:
+        def __init__(self, url):
+            self.side = "service" if "service.filter" in url.parameters else "client"
+
+        async def invoke(self, call_next, invocation):
+            events.append(self.side)
+            return await call_next(invocation)
+
+    class Local(UserService):
+        async def get_user(self, id):
+            assert dubbo.incoming().peer is None
+            dubbo.incoming().response_attachments["x-reply"] = dubbo.incoming().attachments["x-name"]
+            return id
+
+    extensions.register(Filter, "observe", Observe)
+    app = Dubbo(APP, provider=ProviderConfig(scope="local", token=True, filters=("observe",)))
+    app.export(Local(), config=ServiceConfig(version="1"))
+    users = app.refer(UserService, config=ReferenceConfig(scope="local", version="1", filters=("observe",)))
+    async with app:
+        assert app.exported_urls == ()
+        value = StringValue(value="alice")
+        with dubbo.outgoing({"x-name": "one"}) as outgoing:
+            assert await users.get_user(value) is value
+            assert outgoing.response_attachments["x-reply"] == "one"
+        assert events == ["client", "service"]
+        with pytest.raises(LookupError):
+            dubbo.incoming()
+
+
+async def test_local_calls_are_scoped_by_application_group_and_version():
+    app = Dubbo(APP)
+    app.export(Prefixed("a"), config=ServiceConfig(scope="local", group="red", version="2"))
+    app.export(Prefixed("b"), name="blue", config=ServiceConfig(scope="local", group="blue", version="2"))
+    settings = ReferenceConfig(scope="local", group="blue", version="2")
+    users = app.refer(UserService, config=settings)
+    async with app:
+        assert (await users.get_user(StringValue(value="bob"))).value == "b bob"
+        other = Dubbo(APP, consumer=ConsumerConfig(check_reference_timeout=0))
+        other.refer(UserService, config=settings)
+        with pytest.raises(RpcError, match="no provider"):
+            async with other:
+                pytest.fail("the first application's service leaked")
+
+
+async def test_a_local_call_cut_off_by_shutdown_fails_without_cancelling_its_caller():
+    entered = anyio.Event()
+    app = Dubbo(APP, shutdown=ShutdownConfig(grace=0.2))
+    app.export(Holding("local", entered, anyio.Event()), config=ServiceConfig(scope="local"))
+    users = app.refer(UserService, config=ReferenceConfig(scope="local", timeout=60))
+    outcomes = []
+
+    async def call():
+        try:
+            await users.get_user(StringValue(value="hold"))
+        except RpcError as error:
+            outcomes.append(error.status)
+        await anyio.sleep(0)
+        outcomes.append("went on")
+
+    async with anyio.create_task_group() as tasks:
+        async with app:
+            tasks.start_soon(call)
+            await entered.wait()
+            started = anyio.current_time()
+        stopped = anyio.current_time()
+
+    assert outcomes == [Status.UNAVAILABLE, "went on"]
+    assert stopped - started == pytest.approx(0.2)
+
+
+async def test_a_local_call_takes_the_timeout_of_its_method_on_the_service_over_that_of_the_reference():
+    entered = anyio.Event()
+    app = Dubbo(APP)
+    method = MethodConfig(timeout=0.05)
+    app.export(
+        Holding("local", entered, anyio.Event()), config=ServiceConfig(scope="local", methods={"getUser": method})
+    )
+    users = app.refer(UserService, config=ReferenceConfig(scope="local", timeout=0.5))
+    async with app:
+        started = anyio.current_time()
+        with pytest.raises(RpcError, match="did not complete") as failure:
+            await users.get_user(StringValue(value="hold"))
+
+        assert failure.value.status is Status.DEADLINE_EXCEEDED
+        assert anyio.current_time() - started == pytest.approx(0.05)
+
+
+async def test_local_reference_rejects_explicit_remote_endpoints():
+    app = Dubbo(APP)
+    app.refer(UserService, config=ReferenceConfig(scope="local", urls=("tri://127.0.0.1:50051",)))
+    with pytest.raises(ConfigError, match="local reference"):
+        async with app:
+            pytest.fail("an ambiguous reference started")
+
+
+async def test_local_generic_calls_use_the_declared_signature_and_concrete_contract():
+    @dubbo.service("local.Counter")
+    class Counter:
+        async def twice(self, value: int) -> int:
+            return value * 2
+
+    app = Dubbo(APP)
+    app.export(Counter(), config=ServiceConfig(scope="local"))
+    counter = app.refer_generic("local.Counter", config=ReferenceConfig(scope="local"))
+    async with app:
+        assert await counter.call("twice", 21) == 42
+        with pytest.raises(RpcError):
+            await counter.call("twice", 21, types=["java.lang.String"])

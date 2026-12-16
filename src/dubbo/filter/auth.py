@@ -20,6 +20,7 @@
 import base64
 import hmac
 import time
+from typing import cast
 
 import attrs
 from multidict import MultiDict
@@ -36,10 +37,8 @@ __all__ = ["AuthenticationFilter", "SigningFilter"]
 
 class _Auth(Filter):
     def __init__(self, url: URL) -> None:
-        credentials = url.attributes.get(RPC_CREDENTIALS)
-        if not isinstance(credentials, RpcCredentials) or credentials.scheme != url.parameters.get(
-            AUTHENTICATOR_KEY, "basic"
-        ):
+        credentials = cast(RpcCredentials | None, url.attributes.get(RPC_CREDENTIALS))
+        if credentials is None or credentials.scheme != url.parameters.get(AUTHENTICATOR_KEY, "basic"):
             raise ValueError("auth needs matching local credentials")
         self._identity = credentials.identity
         self._secret = credentials.secret

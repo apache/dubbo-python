@@ -33,8 +33,6 @@ __all__ = [
     "CONFIG_CENTER_URL",
     "METADATA_CONSUMER_URL",
     "METADATA_REPORT_URL",
-    "METHOD_CALLBACKS",
-    "METHOD_POLICIES",
     "PROVIDER_URL",
     "RPC_CREDENTIALS",
     "SERVICE_PAYLOAD",
@@ -65,14 +63,10 @@ CONFIG_CENTER_URL = "dubbo.config_center_url"
 METADATA_CONSUMER_URL = "dubbo.metadata_consumer_url"
 # The attribute that holds the URL of the metadata report a registry URL stores metadata in, if not the registry itself.
 METADATA_REPORT_URL = "dubbo.metadata_report_url"
-# Per-method callback extension names, kept local to the reference.
-METHOD_CALLBACKS = "dubbo.method_callbacks"
-# Local validation, caching and fallback policies, keyed by method.
-METHOD_POLICIES = "dubbo.method_policies"
 # On the URL a consumer calls a provider with: the URL the provider published, before the settings of the reference
 # and the override rules changed it.
 PROVIDER_URL = "dubbo.provider_url"
-# The protocol configuration name, then the listener the exported protocols share.
+# The `dubbo.transport.listener.SharedPort` of the listener that ``tri`` and ``dubbo`` share with ``ext-protocol``.
 SHARED_PORT = "dubbo.shared_port"
 # The attribute that holds the ssl.SSLContext the application gives the server or client of a URL, if it gives one.
 SSL_CONTEXT = "dubbo.ssl_context"

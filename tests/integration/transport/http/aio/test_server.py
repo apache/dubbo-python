@@ -166,17 +166,18 @@ async def test_a_peer_that_stops_partway_through_the_preface_is_closed_without_a
         writer.close()
 
 
+@pytest.mark.memory_network
 async def test_a_connection_slow_to_choose_closes_after_the_timeouts() -> None:
     async with AioHttpServer(url(idle_timeout="1000", request_header_timeout="100"), h1=h1_ok, h2=h2_ok) as server:
         port = server.address[1]
+        started = anyio.current_time()
         silent_reader, silent_writer = await raw(port, b"")
         slow_reader, slow_writer = await raw(port, _PREFACE[:10])
-        with anyio.fail_after(0.5):
-            # The preface has begun, so it gets the time of a request head.
-            assert await slow_reader.read() == b""
-        assert not silent_reader.at_eof()
-        with anyio.fail_after(1):
-            assert await silent_reader.read() == b""
+        # The preface has begun, so it gets the time of a request head.
+        assert await slow_reader.read() == b""
+        assert anyio.current_time() - started == pytest.approx(0.1)
+        assert await silent_reader.read() == b""
+        assert anyio.current_time() - started == pytest.approx(1)
         silent_writer.close()
         slow_writer.close()
 
@@ -211,6 +212,7 @@ async def test_a_connection_may_stay_silent_when_the_idle_timeout_is_off() -> No
     [({"h2": h2_ok}, False), ({"h2": h2_ok}, True), ({"h1": h1_ok, "h2": h2_ok}, True)],
     ids=["http2-alone", "http2-alone-over-tls", "http2-by-alpn-beside-http1"],
 )
+@pytest.mark.memory_network
 async def test_an_http2_connection_slow_to_send_its_preface_closes_after_the_timeouts(handlers, tls) -> None:
     context = None
     if tls:
@@ -223,21 +225,20 @@ async def test_an_http2_connection_slow_to_send_its_preface_closes_after_the_tim
         slow_reader, slow_writer = await raw(port, _PREFACE[:10], tls=context)
         started = anyio.current_time()
         # Nothing but HTTP/2 can follow, so the whole preface has the time of the first bytes.
-        with anyio.fail_after(2), contextlib.suppress(ConnectionResetError):
+        with contextlib.suppress(ConnectionResetError):
             await slow_reader.read()
-        with anyio.fail_after(2), contextlib.suppress(ConnectionResetError):
+        assert anyio.current_time() - started == pytest.approx(1)
+        with contextlib.suppress(ConnectionResetError):
             await silent_reader.read()
-        elapsed = anyio.current_time() - started
+        assert anyio.current_time() - started == pytest.approx(1)
         silent_writer.close()
         slow_writer.close()
 
-    assert elapsed == pytest.approx(1, abs=0.05)
 
-
-async def test_a_client_that_sends_the_magic_of_the_preface_but_no_settings_is_closed_after_the_header_timeout() -> (
-    None
-):
-    async with AioHttpServer(url(idle_timeout="1000", request_header_timeout="100"), h1=h1_ok, h2=h2_ok) as server:
+async def test_a_client_that_sends_the_magic_of_the_preface_but_no_settings_is_closed_after_the_header_timeout(
+    on_time,
+) -> None:
+    async with AioHttpServer(url(idle_timeout="5000", request_header_timeout="100"), h1=h1_ok, h2=h2_ok) as server:
         reader, writer = await raw(server.address[1], _PREFACE)
         started = anyio.current_time()
         with anyio.fail_after(2), contextlib.suppress(ConnectionResetError):
@@ -245,7 +246,7 @@ async def test_a_client_that_sends_the_magic_of_the_preface_but_no_settings_is_c
         elapsed = anyio.current_time() - started
         writer.close()
 
-    assert elapsed == pytest.approx(0.1, abs=0.05)
+    on_time(elapsed, 0.1)
 
 
 async def test_closing_the_server_closes_the_connections_still_choosing() -> None:
@@ -357,8 +358,13 @@ async def test_http3_reads_a_parameter_of_its_own_before_the_shared_one() -> Non
 
 @pytest.mark.parametrize(
     "refusal",
-    [OSError(errno.EADDRINUSE, "address already in use"), PermissionError(errno.EACCES, "forbidden")],
-    ids=["taken", "reserved"],
+    [
+        OSError(errno.EADDRINUSE, "address already in use"),
+        PermissionError(errno.EACCES, "forbidden"),
+        # WSAEACCES, as Windows refuses a port in a range it reserves.
+        PermissionError(10013, "forbidden"),
+    ],
+    ids=["taken", "reserved", "reserved-on-windows"],
 )
 async def test_an_ephemeral_port_taken_for_udp_is_tried_again(monkeypatch, refusal) -> None:
     pytest.importorskip("ngquic")
@@ -399,7 +405,7 @@ async def test_a_server_whose_fixed_port_is_taken_for_udp_fails_to_start_and_fre
                 taken.bind(("127.0.0.1", port))
                 break
             except OSError as error:
-                if error.errno not in (errno.EADDRINUSE, errno.EACCES) or attempt == 7:
+                if not (error.errno == errno.EADDRINUSE or isinstance(error, PermissionError)) or attempt == 7:
                     raise
 
         with pytest.raises(OSError) as raised:  # noqa: PT011 - the system words the refusal

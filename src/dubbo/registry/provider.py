@@ -55,7 +55,7 @@ from dubbo.metadata import MetadataInfo, MetadataReport, MetadataType, ServiceIn
 from dubbo.metadata.definition import ServiceDefinition
 from dubbo.metadata.instance import instance_metadata
 from dubbo.metadata.service.server import LocalMetadata
-from dubbo.protocol.exported import DelayedExport, ExportedService
+from dubbo.protocol.exported import ExportedService
 from dubbo.url import ADVERTISED_PORT, URL
 from dubbo.utils import KeptContexts, Latest, backoff, create_background_task_group
 from dubbo.utils.converters import boolean, positive_milliseconds
@@ -93,14 +93,10 @@ async def register_services(
     scope: ApplicationScope,
     *,
     consumer_registries: Sequence[URL] = (),
-    delayed: Sequence[DelayedExport] = (),
-    on_export: Callable[[tuple[URL, ...]], None] | None = None,
 ) -> AsyncGenerator[tuple[URL, ...]]:
     """Register ``services`` of the application of ``scope`` with their registries until the context exits.
 
-    It holds the initial URLs of the MetadataService. Each delayed export
-    joins the existing registrations and updates the same instance. The
-    optional callback receives all bound URLs when they change.
+    It holds the URLs the MetadataService is served with, if the registering serves it.
 
     A service registers only where both the registry and the service
     allow registration and the registry accepts its protocol. In those that
@@ -135,8 +131,7 @@ async def register_services(
         # 1. The URL each service publishes, under the override rules of its configuration center.
         changes: Latest[None] = Latest()
         published: list[_Published] = []
-
-        async def prepare(service: ExportedService, rules: AsyncExitStack) -> None:
+        for service in services:
             # A service registered nowhere still follows the override rules of its configuration center.
             registries = [registry for registry in service.registries if accepts_service(registry, service.url)]
             url = provider_url(service)
@@ -145,11 +140,8 @@ async def register_services(
                     host=await registered_host(application.advertised_host or service.url.host, registries),
                     port=_advertised_port(service.url),
                 )
-            overrides = await rules.enter_async_context(Overrides(url, "provider", lambda: changes.publish(None)))
+            overrides = await stack.enter_async_context(Overrides(url, "provider", lambda: changes.publish(None)))
             published.append(_Published(service=service, url=url, registries=registries, overrides=overrides))
-
-        for service in services:
-            await prepare(service, stack)
 
         def reconfigure() -> None:
             for each in published:
@@ -158,9 +150,7 @@ async def register_services(
         # 2. The MetadataService, in a stack of its own entered before the registrations: it serves until the instances
         # that point to it have left their registries.
         metadata = LocalMetadata(
-            internal_service_urls(
-                config, [service.name for service in services] + [entry.name for entry in delayed], scope
-            ),
+            internal_service_urls(config, [service.name for service in services], scope),
             await stack.enter_async_context(AsyncExitStack()),
             only_v2=bool(application.only_use_metadata_v2),
         )
@@ -172,14 +162,6 @@ async def register_services(
         metadata_type = MetadataType(application.metadata_type or DEFAULT_METADATA_TYPE)
         registrations: list[_InterfaceRegistration | _InstanceRegistration] = []
         centers = dict.fromkeys(registry for each in published for registry in each.registries)
-        centers.update(
-            dict.fromkeys(
-                registry
-                for entry in delayed
-                for registry in entry.registries
-                if any(accepts_service(registry, url) for url in entry.urls)
-            )
-        )
         for registry in centers:
             mode = registry_mode(registry)
             if mode is not RegistryMode.INSTANCE:
@@ -195,7 +177,7 @@ async def register_services(
                     )
                 )
 
-        if not services and not delayed and application.register_consumer and application.name:
+        if not services and application.register_consumer and application.name:
             registrations.extend(
                 _InstanceRegistration(
                     registry=registry,
@@ -242,8 +224,6 @@ async def register_services(
                     if isinstance(registration, _InstanceRegistration) and registration.revision is not None
                 }
             )
-            if on_export is not None:
-                on_export((*(each.service.url for each in published), *metadata.urls))
             if pending is not None:
                 raise pending
 
@@ -272,20 +252,6 @@ async def register_services(
                 if registration.copy_in_background:
                     task_group.start_soon(registration.copy_reports)
 
-        async def start_delayed() -> None:
-            # Bind in deadline order. Only the change loop writes to the registries.
-            started = anyio.current_time()
-            # Each watch closes in the task that entered its cancel scope.
-            async with AsyncExitStack() as rules:
-                for entry in sorted(delayed, key=lambda item: item.delay):
-                    await anyio.sleep_until(started + entry.delay)
-                    for service in await entry.start():
-                        await prepare(service, rules)
-                    changes.publish(None)
-                await anyio.sleep_forever()
-
-        if delayed:
-            task_group.start_soon(start_delayed)
         yield metadata.urls
 
     # Consumers stop calling once they notice, while the services still serve.

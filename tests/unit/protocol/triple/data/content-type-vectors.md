@@ -10,4 +10,3 @@ before updating the digest in `test_media.py`.
 
 From the Python project root run
 `uv run --locked pytest tests/unit/protocol/triple/test_media.py`.
-For real peers see the [interop guide](../../../../interop/README.md).

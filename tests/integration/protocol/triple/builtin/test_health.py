@@ -31,8 +31,6 @@ from dubbo.url import URL
 
 pytestmark = pytest.mark.anyio
 
-# grpcio calls through threads of its own and keeps its deadlines on the real clock.
-_grpcio = pytest.mark.real_clock
 
 _HEALTH = "grpc.health.v1.Health"
 
@@ -177,7 +175,6 @@ async def test_announcing_the_shutdown_reports_not_serving_while_the_services_se
                     ]
 
 
-@_grpcio
 async def test_a_grpcio_client_checks_health(protocol: TripleProtocol, impl, export) -> None:
     exporter = await export(protocol, impl, "?triple.health-enabled=true")
 

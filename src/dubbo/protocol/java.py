@@ -23,7 +23,7 @@ types it declares, and from the rules here for the others.
 
 import collections.abc
 import typing
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Annotated, Any, TypeVar
 
 from dubbo.constants import DEFAULT_SERIALIZATION, PREFER_SERIALIZATION_KEY, SERIALIZATION_IDS, SERIALIZATION_KEY
@@ -37,6 +37,7 @@ from dubbo.utils.converters import comma_separated
 
 __all__ = [
     "caller_error",
+    "integer_check",
     "java_exception",
     "java_type_name",
     "method_descriptor",
@@ -239,6 +240,47 @@ def java_type_name(serialization: JavaSerialization, annotation: Any) -> str:
         return _COLLECTIONS[origin]
 
     raise TypeError(f"{annotation!r} has no Java type")
+
+
+# The bits of the Java types whose integers have a signed range.
+_INTEGER_BITS = {"int": 32, "java.lang.Integer": 32, "long": 64, "java.lang.Long": 64}
+# The Java parameter types of a generic call: the method, its parameter types and its arguments.
+_GENERIC_SIGNATURE = ("java.lang.String", "[Ljava.lang.String;", "[Ljava.lang.Object;")
+
+
+def integer_check(
+    java_types: Sequence[str], *, method: str | None = None
+) -> Callable[[Sequence[Any], type[Exception]], None] | None:
+    """Return what checks that the integers among values of ``java_types`` fit their Java types, ``None`` when none has a range.
+
+    A Java ``int`` and ``long`` and their boxes hold signed integers of 32
+    and 64 bits. The check takes one value for each type and the exception
+    to raise with a value out of range. For the arguments of a generic
+    call, ``$invoke`` or ``$invokeAsync`` as ``method`` names it, it checks
+    the arguments the call carries against the parameter types it carries
+    beside them.
+    """
+    generic = method in ("$invoke", "$invokeAsync") and tuple(java_types) == _GENERIC_SIGNATURE
+    if not generic and not any(name in _INTEGER_BITS for name in java_types):
+        return None
+
+    def check(values: Sequence[Any], error: type[Exception]) -> None:
+        if generic:
+            _, declared, arguments = values
+            if declared is None or arguments is None:
+                return
+        else:
+            declared, arguments = java_types, values
+
+        # A count of values other than that of the types is the error of whoever reads them.
+        for declared_type, value in zip(declared, arguments, strict=False):
+            bits = _INTEGER_BITS.get(declared_type)
+            if bits and isinstance(value, int):
+                limit = 1 << (bits - 1)
+                if not -limit <= value < limit:
+                    raise error(f"value out of range for Java type {declared_type} (signed {bits}-bit integer)")
+
+    return check
 
 
 def java_exception(serialization: JavaSerialization, error: Exception) -> Exception:

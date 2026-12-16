@@ -56,9 +56,8 @@ async def test_a_full_queue_refuses_new_calls_and_cancellation_releases_the_plac
     assert gate.entered == ["wait_first", "last"]
 
 
-@pytest.mark.parametrize("mode", ["default", "isolation"])
-async def test_dispatch_can_be_shared_or_isolated_by_service(gate, call, url, mode):
-    first = url.update_parameters({"threads": "1", "executor-management-mode": mode})
+async def test_each_service_has_slots_of_its_own(gate, call, url):
+    first = url.update_parameters({"threads": "1"})
     second = first.replace(path="example.Other")
     busy = chain_filters(gate, create_service_filters(first))
     other = chain_filters(gate, create_service_filters(second))
@@ -67,40 +66,23 @@ async def test_dispatch_can_be_shared_or_isolated_by_service(gate, call, url, mo
         await anyio.wait_all_tasks_blocked()
         answer = await other.invoke(call("other"))
         gate.opened.set()
-    if mode == "default":
-        assert isinstance(answer.error, RpcError)
-        assert answer.error.status is Status.RESOURCE_EXHAUSTED
-    else:
-        assert answer.value == "other"
-    assert (await other.invoke(call("after"))).value == "after"
+    assert answer.value == "other"
 
 
-async def test_named_executor_limits_services_on_different_ports_and_listener_failures_are_isolated(
-    gate, call, url, isolated_extensions, caplog
-):
-    from dubbo.extension import extensions
-    from dubbo.filter import ExhaustionListener
+@pytest.mark.parametrize("parameters", [{"threads": "0"}, {"threads": "1", "queues": "-2"}])
+def test_capacity_needs_a_slot_and_a_queue_length_of_minus_one_or_more(url, parameters):
+    from dubbo.filter.capacity import CapacityFilter
 
-    refused = []
+    with pytest.raises(ValueError, match="invalid threads or queues"):
+        CapacityFilter(url.update_parameters(parameters))
 
-    class Observe:
-        def rejected(self, interface, method, *, active, waiting):
-            refused.append((method, active, waiting))
-            raise RuntimeError("observer offline")
 
-    extensions.register(ExhaustionListener, "observe", Observe)
-    config = url.update_parameters({"threads": "1", "executor": "shared", "threadpool.exhausted.listeners": "observe"})
-    first = chain_filters(gate, create_service_filters(config))
-    second = chain_filters(gate, create_service_filters(config.replace(port=2, path="else")))
-    async with anyio.create_task_group() as tasks:
-        tasks.start_soon(first.invoke, call("wait"))
-        await anyio.wait_all_tasks_blocked()
-        answer = await second.invoke(call("full"))
-        gate.opened.set()
-    assert answer.error.status is Status.RESOURCE_EXHAUSTED
-    assert refused == [("full", 1, 0)]
-    assert "observer offline" in caplog.text
-    assert (await second.invoke(call("after"))).value == "after"
+def test_references_sharing_consumer_slots_must_agree_on_their_number(url):
+    from dubbo.filter.capacity import CapacityFilter
+
+    CapacityFilter(url.update_parameters({"threads": "2"}), consumer=True)
+    with pytest.raises(ValueError, match="must agree on threads"):
+        CapacityFilter(url.replace(path="other").update_parameters({"threads": "3"}), consumer=True)
 
 
 async def test_consumer_capacity_is_held_for_the_call_and_waiting_has_a_deadline(gate, call, url):
@@ -116,7 +98,10 @@ async def test_consumer_capacity_is_held_for_the_call_and_waiting_has_a_deadline
         answer = await second.invoke(call("full"))
         assert anyio.current_time() - start == pytest.approx(0.042)
         gate.opened.set()
-    assert answer.error.status is Status.DEADLINE_EXCEEDED
+    assert (answer.error.status, answer.error.message) == (
+        Status.DEADLINE_EXCEEDED,
+        "com.example.UserService.full got no consumer slot within 0.042 seconds",
+    )
     assert (await second.invoke(call("after"))).value == "after"
 
 
@@ -139,24 +124,24 @@ async def test_consumer_queue_time_is_not_added_to_the_call_budget(gate, call, u
         tasks.start_soon(release)
         start = anyio.current_time()
         answer = await capacity.invoke(slow, call("queued"))
-        assert anyio.current_time() == pytest.approx(start + 0.1)
-    assert answer.error.status is Status.DEADLINE_EXCEEDED
+        assert anyio.current_time() - start == pytest.approx(0.1)
+
+    assert (answer.error.status, answer.error.message) == (
+        Status.DEADLINE_EXCEEDED,
+        "com.example.UserService.queued did not complete within 0.1 seconds, the wait for a consumer slot included",
+    )
     assert (await capacity.invoke(gate.invoke, call("after"))).value == "after"
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_queue_metrics_do_not_require_rpc_metrics(enabled, gate, call, url):
-    from dubbo.config import MetricsConfig, TracingConfig
-    from dubbo.filter.telemetry import Telemetry
+async def test_a_call_made_while_its_task_holds_a_slot_takes_another_slot(gate, call, url):
+    from dubbo.filter.capacity import CapacityFilter
 
-    telemetry = Telemetry(
-        "a", MetricsConfig(enabled=True, enable_rpc=False, enable_threadpool=enabled), TracingConfig()
-    )
-    invoker = chain_filters(gate, create_service_filters(url.update_parameters({"threads": "1"})))
-    async with telemetry.open(url.scope), anyio.create_task_group() as tasks:
-        tasks.start_soon(invoker.invoke, call("wait"))
-        await anyio.wait_all_tasks_blocked()
-        assert (await invoker.invoke(call("full"))).error.status is Status.RESOURCE_EXHAUSTED
-        gate.opened.set()
-    assert ("dubbo_queue_rejections_total{" in telemetry.prometheus()) is enabled
-    assert len(telemetry.snapshot()) == int(enabled)
+    capacity = CapacityFilter(url.update_parameters({"threads": "2"}), consumer=True)
+
+    async def nested(invocation):
+        return await capacity.invoke(gate.invoke, call("inner"))
+
+    answer = await capacity.invoke(nested, call("outer"))
+
+    assert (answer.value, answer.error) == ("inner", None)
+    assert (await capacity.invoke(gate.invoke, call("after"))).value == "after"

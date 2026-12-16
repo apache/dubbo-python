@@ -77,7 +77,7 @@ async def test_client_closed_while_connecting_releases_its_socket(h2_url) -> Non
     gc.collect()
 
 
-async def test_cancelling_a_client_close_aborts_its_connections_at_once(request_headers, h2_url) -> None:
+async def test_cancelling_a_client_close_aborts_its_connections_at_once(request_headers, h2_url, on_time) -> None:
     async def handler(stream) -> None:
         await anyio.sleep_forever()
 
@@ -93,16 +93,17 @@ async def test_cancelling_a_client_close_aborts_its_connections_at_once(request_
             await client.aclose()
 
         # The open stream would hold a graceful close for its grace period of a second.
-        assert anyio.current_time() - started == pytest.approx(0.02)
+        on_time(anyio.current_time() - started, 0.02)
         assert connection.closed
         with pytest.raises(H2ConnectionError):
             await stream.receive_response()
 
 
+@pytest.mark.memory_network
 async def test_client_close_waits_for_its_connections_together(
     monkeypatch: pytest.MonkeyPatch, request_headers, response_headers, h2_url
 ) -> None:
-    monkeypatch.setattr(async_module, "_CLOSE_GRACE", 0.2)
+    monkeypatch.setattr(async_module, "_CLOSE_GRACE", 1.0)
 
     async def handler(stream) -> None:
         # The client reads the GOAWAY before these headers, so its next stream opens another connection.
@@ -124,7 +125,7 @@ async def test_client_close_waits_for_its_connections_together(
         await client.aclose()
 
         # One after another, the three open streams would hold the close for three grace periods.
-        assert anyio.current_time() - started == pytest.approx(0.2)
+        assert anyio.current_time() - started == pytest.approx(1.0)
 
 
 async def test_client_replaces_a_connection_draining_after_goaway(response_headers, h2_url, path_headers) -> None:

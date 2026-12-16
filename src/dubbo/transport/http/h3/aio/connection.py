@@ -198,7 +198,7 @@ class AioH3Connection:
     # Stream operations. Each queues frames and leaves them to the next pass.
 
     def send_informational(self, stream_id: int, headers: H3Headers) -> None:
-        self._call(stream_id, self.engine.send_informational_response, stream_id, _fields(headers))
+        self._send(stream_id, self.engine.send_informational_response, stream_id, _fields(headers))
 
     def priority(self, stream_id: int) -> H3Priority:
         """Return the priority the engine schedules the response of ``stream_id`` with, the default once it is gone."""
@@ -213,17 +213,17 @@ class AioH3Connection:
         self._call(stream_id, self.engine.set_stream_priority, stream_id, h3.Priority(*priority))
 
     def send_response(self, stream_id: int, headers: H3Headers, *, end_stream: bool) -> None:
-        self._call(stream_id, self.engine.send_response, stream_id, _fields(headers), end_stream=end_stream)
+        self._send(stream_id, self.engine.send_response, stream_id, _fields(headers), end_stream=end_stream)
 
     def send_data(self, stream_id: int, data: bytes, *, end_stream: bool) -> bool:
         """Queue body data; return ``False`` once the stream holds more than its send buffer."""
-        return self._call(stream_id, self.engine.send_data, stream_id, data, end_stream=end_stream)
+        return self._send(stream_id, self.engine.send_data, stream_id, data, end_stream=end_stream)
 
     def send_trailers(self, stream_id: int, trailers: H3Headers) -> None:
-        self._call(stream_id, self.engine.send_trailers, stream_id, _fields(trailers))
+        self._send(stream_id, self.engine.send_trailers, stream_id, _fields(trailers))
 
     def end_stream(self, stream_id: int) -> None:
-        self._call(stream_id, self.engine.end_stream, stream_id)
+        self._send(stream_id, self.engine.end_stream, stream_id)
 
     def reset_stream(self, stream_id: int, error_code: int) -> None:
         if self._terminated.is_set():
@@ -381,6 +381,31 @@ class AioH3Connection:
             self._raise_engine_failure(error)
         self.endpoint.schedule(self)
         return result
+
+    def _send(self, stream_id: int, operation: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Run an engine operation that sends on a stream, as `_call` does; a direction the peer reset or asked to stop
+        fails with its `H3StreamResetError`.
+
+        The engine takes the peer's RESET_STREAM or STOP_SENDING as the datagram arrives, and reports it with the
+        events the next pass applies, so a refusal applies them first.
+        """
+        try:
+            return self._call(stream_id, operation, *args, **kwargs)
+        except H3StreamError as error:
+            if not isinstance(error.__cause__, ngquic.StreamStateError):
+                raise
+            try:
+                self._dispatch(self.engine.events())
+            except ngquic.QUICError as cause:
+                failure = H3ConnectionError(str(cause) or type(cause).__name__)
+                self._fail(failure)
+                self._finish()
+                raise failure from cause
+            self.endpoint.schedule(self)
+            stream = self._streams.get(stream_id)
+            if stream is not None:
+                stream.raise_if_send_failed()
+            raise
 
     def _raise_engine_failure(self, error: Exception) -> NoReturn:
         failure = H3ConnectionError(str(error) or type(error).__name__)

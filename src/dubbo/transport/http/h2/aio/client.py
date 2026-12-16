@@ -95,7 +95,7 @@ class AioH2Client(H2Client):
 
     @property
     def available(self) -> bool:
-        return not self._closed and (self._dialer.lazy or self._dialer.connected)
+        return not self._closed and (self._dialer.connected or self._dialer.lazy)
 
     async def open_stream(self, headers: H2Headers, *, end_stream: bool = False) -> AioH2ClientStream:
         replaced = False

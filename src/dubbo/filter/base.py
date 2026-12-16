@@ -79,10 +79,15 @@ class Filter(typing.Protocol):
 
 
 def create_filters(names: Sequence[str], url: URL, *, defaults: Sequence[Filter] = ()) -> list[Filter]:
-    """Insert activated filters at ``default`` or first, skipping excluded extension names.
+    """Return ``defaults`` and the filters ``names`` names, each created with ``url``, the first outermost.
 
-    ``-name`` removes a named extension even when inherited. Authentication
-    and configured limits remain in force independently of named filters.
+    ``defaults`` come where ``default`` stands among ``names``, first when
+    it is absent, and are left out by ``-default``. ``-name`` leaves out
+    the filter ``name``, wherever it is named, as in a list a service
+    inherits; a name counts once, where it first stands.
+
+    Raises:
+        ExtensionError: A filter is not installed.
     """
     excluded = {name[1:] for name in names if name.startswith("-")}
     ordered = dict.fromkeys(names if "default" in names else ("default", *names))

@@ -51,3 +51,11 @@ def test_comma_separated_drops_spaces_and_empty_items(text, items):
 )
 def test_to_milliseconds_rounds_up(seconds, text):
     assert to_milliseconds(seconds) == text
+
+
+def test_to_milliseconds_of_the_time_left_before_a_deadline_is_never_more_than_was_given():
+    # A monotonic reading for which the float arithmetic gives 0.15000000002328306.
+    now = 508243.06489037885
+    deadline = now + 0.15
+
+    assert to_milliseconds(deadline - now) == "150"

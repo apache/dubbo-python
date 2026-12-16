@@ -22,8 +22,6 @@ from dubbo.transport.zookeeper import ZookeeperError
 pytestmark = pytest.mark.anyio
 
 
-# The client connects in threads of its own.
-@pytest.mark.real_clock
 async def test_unreachable_ensemble_fails_to_connect(zk):
     with pytest.raises(ZookeeperError, match=r"cannot connect on ZooKeeper 127\.0\.0\.1:1"):
         async with zk("zookeeper://127.0.0.1:1?timeout=500"):

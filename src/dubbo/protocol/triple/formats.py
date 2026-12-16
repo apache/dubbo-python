@@ -109,22 +109,36 @@ def provider_formats(url: URL, service: Service) -> tuple[URL, dict[str, set[str
     return url.replace(parameters=parameters), methods
 
 
+def selecting_methods(url: URL, service: Service) -> frozenset[str]:
+    """Return the names of the methods of ``service`` whose calls the reference ``url`` always gives a content type.
+
+    They are all of them when the reference names one, else those it names
+    one for. Their values travel as that content type says, never in the
+    serialization of the reference.
+    """
+    if TRI_CONTENT_TYPE_KEY in url.parameters:
+        return frozenset(method.name for method in service.methods)
+    return frozenset(
+        method.name for method in service.methods if f"{method.name}.{TRI_CONTENT_TYPE_KEY}" in url.parameters
+    )
+
+
 def with_default_serialization(url: URL, service: Service, *, server: bool) -> URL:
     """Use the local contract for an explicit media selection without a legacy serialization."""
     if SERIALIZATION_KEY in url.parameters:
         return url
-    key = TRI_CONTENT_TYPES_KEY if server else TRI_CONTENT_TYPE_KEY
+    if not server:
+        # Only the methods left to the serialization of the reference decide it.
+        selecting = selecting_methods(url, service)
+        if selecting and any(not takes_messages(method) for method in service.methods if method.name not in selecting):
+            return url.update_parameters({SERIALIZATION_KEY: DEFAULT_JAVA_SERIALIZATION})
+        return url
+    key = TRI_CONTENT_TYPES_KEY
     if not any(k == key or k.endswith("." + key) for k in url.parameters):
         return url
     if any(not takes_messages(method) for method in service.methods):
         # A JSON-only service can use Python models without a Java class name.
-        if server and _types(url.parameters[key]) <= {JSON, HTTP_JSON}:
-            return url.update_parameters({SERIALIZATION_KEY: "json"})
-        if not server and all(
-            url.parameters.get(f"{method.name}.{key}", url.parameters.get(key)) in (JSON, HTTP_JSON)
-            and isinstance(method_key(service, method.name, method), str)
-            for method in service.methods
-        ):
+        if _types(url.parameters[key]) <= {JSON, HTTP_JSON}:
             return url.update_parameters({SERIALIZATION_KEY: "json"})
         return url.update_parameters({SERIALIZATION_KEY: DEFAULT_JAVA_SERIALIZATION})
     return url

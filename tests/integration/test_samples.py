@@ -46,7 +46,6 @@ from dubbo.config import (
     RegistryMode,
     ServiceConfig,
     ShutdownConfig,
-    TracingConfig,
 )
 
 # Samples show the API, whatever the platform; CI runs them on Linux.
@@ -762,7 +761,6 @@ class _PythonPicker(_Picker):
 
 
 @pytest.mark.anyio
-@pytest.mark.real_clock
 @pytest.mark.skipif(_MAVEN is None, reason="needs Maven and a JDK")
 async def test_the_java_sample_direct_calls_preserve_integer_boundaries(java_sample, tmp_path):
     app = dubbo.Dubbo(application=ApplicationConfig(name="integer-client"))
@@ -838,17 +836,13 @@ def _auth_settings(scheme):
 
 
 @pytest.mark.anyio
-@pytest.mark.real_clock
 @pytest.mark.parametrize("scheme", ["basic", "accesskey"])
 @pytest.mark.skipif(_MAVEN is None, reason="needs Maven and a JDK")
 async def test_the_java_sample_verifies_service_authentication_from_python(java_sample, scheme, tmp_path):
     directory = SAMPLES / "interop/java"
     command = [*java_sample, "org.apache.dubbo.samples.AuthProbe"]
     settings = _auth_settings(scheme)
-    client = dubbo.Dubbo(
-        application=ApplicationConfig(name="auth-python"),
-        tracing=TracingConfig(enabled=True, baggage_fields=("tenant",)),
-    )
+    client = dubbo.Dubbo(application=ApplicationConfig(name="auth-python"))
     address = "tri://127.0.0.1:50052"
     good = client.refer(_Picker, url=address, config=ReferenceConfig(**settings, retries=0, timeout=3))
     unsigned = client.refer(
@@ -863,26 +857,18 @@ async def test_the_java_sample_verifies_service_authentication_from_python(java_
     ):
         async with client:
             assert await good.pick(7) == "int 7"
-            with dubbo.outgoing({"baggage": "tenant=blue,private=secret"}):
-                seen = await good.pick(8)
-            attempt, call = client.spans[-2:]
-            assert attempt.parent_id == call.span_id
-            assert seen == f"00-{call.trace_id}-{attempt.span_id}-01 tenant=blue"
             with pytest.raises(dubbo.RpcError):
                 await unsigned.pick(7)
 
 
 @pytest.mark.anyio
-@pytest.mark.real_clock
 @pytest.mark.parametrize("scheme", ["basic", "accesskey"])
 @pytest.mark.skipif(_MAVEN is None, reason="needs Maven and a JDK")
 async def test_the_java_sample_verifies_service_authentication_from_java(java_sample, scheme):
     directory = SAMPLES / "interop/java"
     command = [*java_sample, "org.apache.dubbo.samples.AuthProbe"]
     settings = _auth_settings(scheme)
-    server = dubbo.Dubbo(
-        protocols={"tri": ProtocolConfig(host="127.0.0.1", port=0)}, tracing=TracingConfig(enabled=True)
-    )
+    server = dubbo.Dubbo(protocols={"tri": ProtocolConfig(host="127.0.0.1", port=0)})
     server.export(_PythonPicker(), config=ServiceConfig(**settings))
     async with server:
         port = server.exported_urls[0].port
@@ -890,9 +876,6 @@ async def test_the_java_sample_verifies_service_authentication_from_java(java_sa
             result = await anyio.run_process([*command, "client", scheme, str(port)], cwd=directory, check=False)
         assert result.returncode == 0, result.stderr.decode()
         assert "python 7" in result.stdout.decode().splitlines()
-        [span] = server.spans
-        assert span.trace_id == "0123456789abcdef0123456789abcdef"
-        assert span.parent_id == "fedcba9876543210"
 
 
 _GO = shutil.which("go")

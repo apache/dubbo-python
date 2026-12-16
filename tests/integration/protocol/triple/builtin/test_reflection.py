@@ -24,8 +24,7 @@ from dubbo import Status
 from dubbo._proto.grpc.reflection.v1 import reflection_pb2 as v1
 from dubbo._proto.grpc.reflection.v1alpha import reflection_pb2 as v1alpha
 
-# grpcio calls through threads of its own and keeps its deadlines on the real clock.
-pytestmark = [pytest.mark.anyio, pytest.mark.real_clock]
+pytestmark = pytest.mark.anyio
 
 
 async def _reflect(exporter, request, version="v1alpha"):

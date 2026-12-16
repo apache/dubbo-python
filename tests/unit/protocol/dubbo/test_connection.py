@@ -16,6 +16,7 @@
 # under the License.
 
 import asyncio
+import math
 import struct
 from typing import Any
 
@@ -25,7 +26,7 @@ import pytest
 from dubbo.protocol.dubbo.connection import ConnectionSettings, DubboConnection, EventBodies
 from dubbo.serialization.hessian2 import Hessian2Serialization
 from dubbo.url import URL
-from dubbo.utils.net import read_buffer
+from dubbo.utils.net import READ_BUFFER_SIZE, read_buffer
 
 pytestmark = pytest.mark.anyio
 
@@ -60,27 +61,149 @@ def _connection(
     *,
     pause_reading: bool = False,
     on_frame: Any = None,
-    buffer_size: int = 65536,
+    header_timeout: float = math.inf,
+    heartbeat: float | None = None,
 ) -> DubboConnection:
     connection = DubboConnection(
         on_frame=on_frame or (lambda _connection, _flags, _status, _request_id, body: frames.append(body)),
         on_closed=lambda _connection: None,
         serialization_id=2,
         events=EventBodies.from_serialization(Hessian2Serialization(URL(protocol="dubbo"))),
-        heartbeat=None,
+        heartbeat=heartbeat,
         idle_timeout=60.0,
+        header_timeout=header_timeout,
         max_body=8 * 1024 * 1024,
         pause_reading=pause_reading,
-        buffer_size=buffer_size,
     )
     connection.connection_made(transport)
     return connection
 
 
 def _receive(connection: DubboConnection, data: bytes) -> None:
-    buffer = connection.get_buffer(-1)
-    buffer[: len(data)] = data
-    connection.buffer_updated(len(data))
+    """Hand ``data`` to the connection as a transport does: as much at a time as the buffer it offers takes."""
+    while data:
+        buffer = connection.get_buffer(-1)
+        count = min(len(buffer), len(data))
+        buffer[:count] = data[:count]
+        connection.buffer_updated(count)
+        data = data[count:]
+
+
+async def test_a_header_partly_received_takes_no_room_for_a_body() -> None:
+    frames: list[bytes] = []
+    connection = _connection(_Transport(), frames)
+    frame = struct.pack(">HBBqI", 0xDABB, 0xC2, 0, 1, 6) + b"abcdef"
+
+    _receive(connection, frame[:2])
+
+    assert len(connection.get_buffer(-1).obj) == 16
+    _receive(connection, frame[2:])
+    assert frames == [b"abcdef"]
+    connection.connection_lost(None)
+
+
+class _Aborting(_Transport):
+    def __init__(self) -> None:
+        super().__init__()
+        self.aborted: float | None = None
+
+    def abort(self) -> None:
+        self.aborted = anyio.current_time()
+
+
+@pytest.mark.parametrize("sent", [2, 15])
+async def test_a_header_that_stays_partly_received_closes_the_connection_at_its_deadline(sent: int) -> None:
+    transport = _Aborting()
+    connection = _connection(transport, [], header_timeout=1.0)
+    frame = struct.pack(">HBBqI", 0xDABB, 0xC2, 0, 1, 6) + b"abcdef"
+    started = anyio.current_time()
+
+    _receive(connection, frame[:sent])
+    await anyio.sleep(1.1)
+
+    assert transport.aborted == started + 1
+    connection.connection_lost(None)
+
+
+@pytest.mark.parametrize("sent", [16, 20])
+async def test_a_body_partly_received_is_left_to_the_idle_timeout(sent: int) -> None:
+    transport = _Aborting()
+    connection = _connection(transport, [], header_timeout=1.0)
+    frame = struct.pack(">HBBqI", 0xDABB, 0xC2, 0, 1, 6) + b"abcdef"
+
+    _receive(connection, frame[:sent])
+    await anyio.sleep(3)
+
+    assert transport.aborted is None
+    connection.connection_lost(None)
+
+
+async def test_bytes_that_keep_coming_do_not_move_the_deadline_of_their_header() -> None:
+    transport = _Aborting()
+    connection = _connection(transport, [], header_timeout=1.0)
+    frame = struct.pack(">HBBqI", 0xDABB, 0xC2, 0, 1, 6) + b"abcdef"
+    started = anyio.current_time()
+
+    for byte in frame[:8]:
+        _receive(connection, bytes([byte]))
+        await anyio.sleep(0.15)
+
+    assert transport.aborted == started + 1
+    connection.connection_lost(None)
+
+
+async def test_each_header_has_its_deadline_from_its_own_first_byte() -> None:
+    frames: list[bytes] = []
+    transport = _Aborting()
+    connection = _connection(transport, frames, header_timeout=1.0)
+    frame = struct.pack(">HBBqI", 0xDABB, 0xC2, 0, 1, 6) + b"abcdef"
+    started = anyio.current_time()
+
+    _receive(connection, frame[:4])
+    await anyio.sleep(0.6)
+    _receive(connection, frame[4:] + frame[:4])
+    await anyio.sleep(0.6)
+    still_open = transport.aborted is None
+    await anyio.sleep(0.6)
+
+    assert (frames, still_open, transport.aborted) == ([b"abcdef"], True, pytest.approx(started + 1.6))
+    connection.connection_lost(None)
+
+
+async def test_a_header_after_a_large_frame_has_its_deadline_from_its_own_first_byte() -> None:
+    frames: list[bytes] = []
+    transport = _Aborting()
+    connection = _connection(transport, frames, header_timeout=1.0)
+    large = struct.pack(">HBBqI", 0xDABB, 0xC2, 0, 1, READ_BUFFER_SIZE) + bytes(READ_BUFFER_SIZE)
+    frame = struct.pack(">HBBqI", 0xDABB, 0xC2, 0, 2, 6) + b"abcdef"
+
+    # The large frame fills the connection's own buffer, whose last bytes start the next header.
+    _receive(connection, large[:20])
+    _receive(connection, large[20:] + frame[:4])
+    started = anyio.current_time()
+    await anyio.sleep(0.6)
+    _receive(connection, frame[4:] + frame[:4])
+    await anyio.sleep(0.6)
+    still_open = transport.aborted is None
+    await anyio.sleep(0.6)
+
+    assert (len(frames), frames[-1], still_open) == (2, b"abcdef", True)
+    assert transport.aborted == pytest.approx(started + 1.6)
+    connection.connection_lost(None)
+
+
+async def test_a_header_received_whole_leaves_no_deadline_behind() -> None:
+    frames: list[bytes] = []
+    transport = _Aborting()
+    connection = _connection(transport, frames, header_timeout=1.0)
+    frame = struct.pack(">HBBqI", 0xDABB, 0xC2, 0, 1, 6) + b"abcdef"
+
+    _receive(connection, frame[:4])
+    _receive(connection, frame[4:])
+    await anyio.sleep(3)
+
+    assert (frames, transport.aborted) == ([b"abcdef"], None)
+    connection.connection_lost(None)
 
 
 async def test_a_frame_takes_memory_as_its_bytes_arrive() -> None:
@@ -283,6 +406,23 @@ async def test_a_heartbeat_is_answered_in_the_serialization_it_came_in(serializa
     connection.connection_lost(None)
 
 
+async def test_a_connection_whose_peer_answers_each_heartbeat_at_once_sends_one_every_heartbeat() -> None:
+    sent: list[float] = []
+
+    class Answering(_Transport):
+        def write(self, data: Any) -> None:
+            sent.append(anyio.current_time())
+            request_id = struct.unpack_from(">q", data, 4)[0]
+            answer = struct.pack(">HBBqI", 0xDABB, 0x22, 20, request_id, 1) + b"N"
+            asyncio.get_running_loop().call_soon(_receive, connection, answer)
+
+    connection = _connection(Answering(), [], heartbeat=0.05)
+    await anyio.sleep(1)
+    connection.connection_lost(None)
+
+    assert sent == pytest.approx([0.05 * beat for beat in range(1, 21)])
+
+
 async def test_only_a_writer_that_finds_room_writes_once_writing_resumes() -> None:
     connection = _connection(_Transport(), [])
     written: list[int] = []
@@ -327,16 +467,18 @@ def test_the_idle_timeout_of_a_connection_is_three_heartbeats_unless_set() -> No
     assert (settings.heartbeat, settings.idle_timeout) == (20.0, 60.0)
 
 
+@pytest.mark.parametrize(("query", "expected"), [("", None), ("?keep.alive=true", True), ("?keep.alive=false", False)])
+def test_keep_alive_is_left_to_the_system_unless_set(query, expected) -> None:
+    assert ConnectionSettings.from_url(URL.parse(f"dubbo://127.0.0.1:1/x{query}")).keep_alive is expected
+
+
 @pytest.mark.parametrize("size", [1, 7, 33])
-async def test_read_buffers_smaller_than_a_frame_do_not_truncate_it(size):
+async def test_frames_that_arrive_in_pieces_are_received_whole(size):
     frames = []
-    settings = ConnectionSettings.from_url(URL.parse(f"dubbo://127.0.0.1:1/x?buffer={size}&keep.alive=true"))
-    assert settings.keep_alive is True
-    connection = _connection(_Transport(), frames, buffer_size=settings.buffer)
+    connection = _connection(_Transport(), frames)
     body = b"abc" * 100
     data = (struct.pack(">HBBqI", 0xDABB, 0xC2, 0, 1, len(body)) + body) * 2
     for offset in range(0, len(data), size):
-        assert len(connection.get_buffer(-1)) == size
         _receive(connection, data[offset : offset + size])
     assert frames == [body, body]
     connection.connection_lost(None)

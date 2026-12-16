@@ -31,7 +31,6 @@ from dubbo.constants import (
     AUTHENTICATOR_KEY,
     TRI_CONTENT_TYPE_KEY,
     TRI_HTTP_VERSION_KEY,
-    URL_MERGE_PROCESSOR_KEY,
 )
 from dubbo.extension import Resource
 from dubbo.protocol.media import is_capability
@@ -214,7 +213,6 @@ class Overrides(Resource):
                     not in (
                         AUTH_KEY,
                         AUTHENTICATOR_KEY,
-                        URL_MERGE_PROCESSOR_KEY,
                         TRI_CONTENT_TYPE_KEY,
                         TRI_HTTP_VERSION_KEY,
                     )

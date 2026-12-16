@@ -23,7 +23,7 @@ import pytest
 
 ngquic = pytest.importorskip("ngquic")
 
-from dubbo.transport.http.h3 import H3ConnectionError, H3ErrorCode, H3Priority  # noqa: E402
+from dubbo.transport.http.h3 import H3ConnectionError, H3ErrorCode, H3Priority, H3StreamResetError  # noqa: E402
 from dubbo.transport.http.h3.aio.connection import AioH3Connection  # noqa: E402
 from dubbo.transport.http.h3.aio.endpoint import AioQuicEndpoint  # noqa: E402
 
@@ -196,6 +196,30 @@ async def test_a_connection_lost_after_the_request_headers_went_out_fails_the_se
     assert stream is not None
     with pytest.raises(H3ConnectionError, match="lost"):
         await stream.send_data(b"body")
+
+
+async def test_a_send_the_engine_refuses_as_the_peer_asked_to_stop_fails_with_the_code_of_the_peer() -> None:
+    class Stopped(_Requests):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pending: list[object] = []
+
+        def send_data(self, stream_id: int, data: bytes, *, end_stream: bool) -> bool:
+            # The engine took the peer's STOP_SENDING with a datagram, and reports it with its next events.
+            self.pending.append(ngquic.StopSendingReceived(stream_id, H3ErrorCode.H3_REQUEST_REJECTED))
+            raise ngquic.StreamStateError(f"stream {stream_id} has no open message body")
+
+        def events(self) -> list[object]:
+            events, self.pending = self.pending, []
+            return events
+
+    connection = _connection(Stopped())
+    stream = await connection.open_stream(_POST, end_stream=False)
+    assert stream is not None
+
+    with pytest.raises(H3StreamResetError) as raised:
+        await stream.send_data(b"more")
+    assert raised.value.error_code == H3ErrorCode.H3_REQUEST_REJECTED
 
 
 async def test_cancelling_an_open_stream_after_its_stream_was_allocated_resets_the_stream() -> None:
