@@ -106,6 +106,7 @@ from dubbo.constants import (
     TOKEN_KEY,
     TPS_INTERVAL_KEY,
     TPS_KEY,
+    TRACING_KEY,
     TRIPLE_KEY,
     UNLOAD_CLUSTER_RELATED_KEY,
     VERSION_KEY,
@@ -318,6 +319,9 @@ class ApplicationConfig:
             for each protocol whose ``advertised_port`` is not set; ``None``
             registers that one. The ``DUBBO_PORT_TO_REGISTRY`` environment
             variable sets it.
+        tracing: Whether to trace served calls and outgoing attempts with
+            OpenTelemetry; ``None`` means ``False``. Needs
+            ``apache-dubbo[otel]``.
     """
 
     name: str | None = attrs.field(default=None, validator=non_empty, metadata=url_parameter(APPLICATION_KEY))
@@ -346,6 +350,7 @@ class ApplicationConfig:
         validator=port_number,
         metadata=env_variable("DUBBO_PORT_TO_REGISTRY"),
     )
+    tracing: bool | None = attrs.field(default=None, metadata=url_parameter(TRACING_KEY))
 
     def __attrs_post_init__(self) -> None:
         check_url_keys(self, self.parameters)
