@@ -36,16 +36,21 @@ class FailoverCluster(BaseCluster):
     attempts after the first. A streaming call makes one attempt. Each
     retry asks the directory for the candidates again; when none is left,
     the call ends with the last failure.
+
+    Raises:
+        ValueError: ``retries`` or a ``{method}.retries`` is negative.
     """
 
     _settings = (*BaseCluster._settings, RETRIES_KEY)
 
     def _configure(self, url: URL) -> None:
         super()._configure(url)
-        self._attempts = url.get_parameter(RETRIES_KEY, int, DEFAULT_RETRIES) + 1
-        self._method_attempts = {
-            method: retries + 1 for method, retries in url.get_method_parameters(RETRIES_KEY, int).items()
-        }
+        retries = url.get_parameter(RETRIES_KEY, int, DEFAULT_RETRIES)
+        method_retries = url.get_method_parameters(RETRIES_KEY, int)
+        if min([retries, *method_retries.values()]) < 0:
+            raise ValueError(f"{RETRIES_KEY} must not be negative")
+        self._attempts = retries + 1
+        self._method_attempts = {method: count + 1 for method, count in method_retries.items()}
 
     async def _invoke(self, invocation: Invocation, invokers: Sequence[Invoker]) -> Result:
         attempts = self._get_attempts(invocation)
