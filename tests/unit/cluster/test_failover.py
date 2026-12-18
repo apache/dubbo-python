@@ -73,6 +73,15 @@ async def test_failover_makes_retries_plus_one_attempts(query, attempts, provide
     assert (result, remote.calls) == (unavailable, attempts)
 
 
+@pytest.mark.parametrize(
+    "query", ["retries=-1", "greet.retries=-1"], ids=["negative-retries", "negative-method-retries"]
+)
+async def test_failover_refuses_negative_retries(query, open_cluster):
+    with pytest.raises(ValueError, match="retries must not be negative"):
+        async with open_cluster("failover", query=query):
+            pass
+
+
 async def test_failover_does_not_retry_opening_a_stream(provider, unavailable, open_cluster, streaming_call):
     remote = provider("a", unavailable)
 
