@@ -263,6 +263,7 @@ __all__ = [
     "TOKEN_KEY",
     "TPS_INTERVAL_KEY",
     "TPS_KEY",
+    "TRACING_KEY",
     "TRIPLE_KEY",
     "TRI_CONTENT_TYPES_KEY",
     "TRI_CONTENT_TYPE_KEY",
@@ -347,6 +348,7 @@ TIMEOUT_KEY = "timeout"  # Milliseconds.
 TOKEN_KEY = "token"  # Secret a provider registers, which each call to it attaches.
 TPS_INTERVAL_KEY = "tps.interval"  # Milliseconds of each window that "tps" counts calls in.
 TPS_KEY = "tps"  # Calls a provider serves in each window.
+TRACING_KEY = "tracing"  # "true" traces served calls and outgoing attempts with OpenTelemetry.
 VERSION_KEY = "version"  # Part of the service identity.
 WARMUP_KEY = "warmup"  # Milliseconds after it registers over which a provider's weight rises to the full.
 WEIGHT_KEY = "weight"  # Share of the calls a provider takes, relative to the others.

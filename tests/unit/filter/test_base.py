@@ -26,6 +26,7 @@ from dubbo.filter.activecount import ActiveCountFilter
 from dubbo.filter.actives import ActivesFilter
 from dubbo.filter.deprecated import DeprecatedFilter
 from dubbo.filter.executes import ExecutesFilter
+from dubbo.filter.otel import OtelClientTraceFilter, OtelServerTraceFilter
 from dubbo.filter.token import TokenFilter
 from dubbo.filter.tps import TpsFilter
 from dubbo.url import URL
@@ -38,19 +39,40 @@ pytestmark = pytest.mark.anyio
     [
         (
             "service",
-            {"accesslog": "true", "token": "s", "getUser.tps": "2", "executes": "0", "service.filter": "named"},
-            [AccessLogFilter, TokenFilter, TpsFilter, "named"],
+            {
+                "tracing": "true",
+                "accesslog": "true",
+                "token": "s",
+                "getUser.tps": "2",
+                "executes": "0",
+                "service.filter": "named",
+            },
+            [OtelServerTraceFilter, AccessLogFilter, TokenFilter, TpsFilter, "named"],
         ),
         (
             "attempt",
-            {"getUser.deprecated": "true", "actives": "2", "tps": "1", "reference.attempt-filter": "named"},
-            [DeprecatedFilter, ActivesFilter, "named"],
+            {
+                "tracing": "true",
+                "getUser.deprecated": "true",
+                "actives": "2",
+                "tps": "1",
+                "reference.attempt-filter": "named",
+            },
+            [OtelClientTraceFilter, DeprecatedFilter, ActivesFilter, "named"],
         ),
         ("attempt", {"loadbalance": "leastactive"}, [ActiveCountFilter]),
         ("attempt", {"getUser.loadbalance": "leastactive"}, [ActiveCountFilter]),
         ("attempt", {"actives": "2", "loadbalance": "leastactive"}, [ActivesFilter]),
-        ("service", {"accesslog": "false", "executes": "0", "deprecated": "false", "actives": "0"}, []),
-        ("attempt", {"accesslog": "false", "executes": "0", "deprecated": "false", "actives": "0"}, []),
+        (
+            "service",
+            {"tracing": "false", "accesslog": "false", "executes": "0", "deprecated": "false", "actives": "0"},
+            [],
+        ),
+        (
+            "attempt",
+            {"tracing": "false", "accesslog": "false", "executes": "0", "deprecated": "false", "actives": "0"},
+            [],
+        ),
         ("attempt", {"loadbalance": "roundrobin"}, []),
         ("attempt", {"deprecated": "maybe"}, []),
     ],
