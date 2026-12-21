@@ -427,8 +427,18 @@ class _InterfaceRegistration:
             await self.registered.pop(url)()
 
     async def unregister(self) -> None:
+        """Release every URL registered; one that fails is logged, as the registry drops it with the session."""
         while self.registered:
-            await self.registered.pop(next(iter(self.registered)))()
+            url = next(iter(self.registered))
+            try:
+                await self.registered.pop(url)()
+            except Exception:
+                _logger.warning(
+                    "Cannot unregister %s from %s; it leaves when the session ends",
+                    url.path,
+                    self.registry.address,
+                    exc_info=True,
+                )
 
 
 @attrs.define(kw_only=True, eq=False)
@@ -568,9 +578,18 @@ class _InstanceRegistration:
             await replaced()
 
     async def unregister(self) -> None:
+        """Release the instance; a failure is logged, as the registry drops the instance with the session."""
         release, self.release = self.release, None
-        if release is not None:
+        if release is None:
+            return
+        try:
             await release()
+        except Exception:
+            _logger.warning(
+                "Cannot unregister the instance from %s; it leaves when the session ends",
+                self.registry.address,
+                exc_info=True,
+            )
 
 
 def _advertised_port(url: URL) -> int:

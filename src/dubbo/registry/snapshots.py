@@ -47,7 +47,10 @@ _FLUSH_TIMEOUT = 1.0
 
 @asynccontextmanager
 async def protected(registry: URL, source: AsyncIterator[list[T]]) -> AsyncGenerator[AsyncIterator[list[T]]]:
-    """Delay a raw empty notification after known providers, never an explicit removal or a filtered result."""
+    """Delay an empty notification after known providers, which may be a lost session rather than their leaving.
+
+    The registries tell neither apart, so the last provider leaving is held too.
+    """
     if not registry.get_parameter(ENABLE_EMPTY_PROTECTION_KEY, boolean, False):
         yield source
         return

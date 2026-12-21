@@ -65,7 +65,7 @@ class ZookeeperInterfaceRegistry(InterfaceRegistry):
         parent = f"{self._root}/{_encode(interface)}/{PROVIDERS_CATEGORY}"
 
         async with client.watch_children(parent) as snapshots:
-            yield (_urls(children, parent) async for children in snapshots)
+            yield _urls(snapshots, parent)
 
     async def aclose(self) -> None:
         self._client = None
@@ -126,13 +126,18 @@ def _encode(text: str) -> str:
     return quote_plus(text, safe="*").replace("~", "%7E")
 
 
-def _urls(children: list[str], parent: str) -> list[URL]:
-    urls = []
-    for child in children:
-        try:
-            urls.append(_parse_full_string(unquote_plus(child, errors="strict")))
-        except ValueError:
-            # The name is left out: it is written by others and may hold a token or password.
-            _logger.warning("Ignoring a node in %s, which holds no URL", parent)
+async def _urls(snapshots: AsyncIterator[list[str]], parent: str) -> AsyncGenerator[list[URL]]:
+    """Yield the URLs each snapshot of the children of ``parent`` names, reading each child once while it stays."""
+    read: dict[str, URL | None] = {}
+    async for children in snapshots:
+        read = {child: read[child] if child in read else _url(child, parent) for child in children}
+        yield [url for url in read.values() if url is not None]
 
-    return urls
+
+def _url(child: str, parent: str) -> URL | None:
+    try:
+        return _parse_full_string(unquote_plus(child, errors="strict"))
+    except ValueError:
+        # The name is left out: it is written by others and may hold a token or password.
+        _logger.warning("Ignoring a node in %s, which holds no URL", parent)
+        return None

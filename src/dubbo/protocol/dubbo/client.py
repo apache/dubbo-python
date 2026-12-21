@@ -69,7 +69,7 @@ class DubboClient(Resource):
         self._serialization_id = serialization_id
         self._events = EventBodies.from_serialization(serialization)
         self._connection: DubboConnection | None = None
-        self._dialer = Dialer(self._open_connection, parameters=url.parameters)
+        self._dialer = Dialer.from_parameters(self._open_connection, url.parameters)
         self._pending: dict[int, asyncio.Future[tuple[int, bytes]]] = {}
         self._closed = False
 

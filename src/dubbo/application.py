@@ -28,6 +28,7 @@ from os import PathLike
 from typing import Self, TypeVar, cast
 
 import anyio
+import attrs
 
 from dubbo.cluster import DynamicDirectory
 from dubbo.config import (
@@ -67,7 +68,7 @@ from dubbo.rpc.client import GenericService, proxy
 from dubbo.rpc.definition import Service, get_definition
 from dubbo.rpc.invocation import Invocation, Invoker, Result
 from dubbo.url import URL
-from dubbo.utils.async_ import map_limited
+from dubbo.utils.async_ import copy_error, map_limited
 from dubbo.utils.converters import boolean
 
 __all__ = ["Dubbo"]
@@ -632,8 +633,8 @@ class Dubbo(anyio.AsyncContextManagerMixin):
 class _DeferredReference(Invoker):
     """Open and check one reference on demand, once per successful application lifetime.
 
-    A call that finds no provider within ``timeout`` fails, and the next
-    call opens and checks again.
+    A call that finds no provider within ``timeout`` fails, as do the calls
+    that arrived while it opened, and the next call opens and checks again.
     """
 
     def __init__(
@@ -652,17 +653,32 @@ class _DeferredReference(Invoker):
         self._directories = directories
         self._timeout = timeout
         self._invoker: Invoker | None = None
+        # The opening under way, whose outcome the calls that arrive meanwhile take.
+        self._opening: _Opening | None = None
 
     @property
     def url(self) -> URL:
         return self._url
 
     async def invoke(self, invocation: Invocation) -> Result:
-        if self._invoker is None:
+        while self._invoker is None:
+            opening = self._opening
+            if opening is not None:
+                await opening.done.wait()
+                if opening.error is not None:
+                    return Result(error=copy_error(opening.error))
+                # The opening succeeded, or its call was cancelled and this one opens again.
+                continue
+
+            opening = self._opening = _Opening()
             try:
                 self._invoker = await self._holding.share((_DeferredReference, self), self._open)
             except Exception as error:
+                opening.error = error
                 return Result(error=error)
+            finally:
+                self._opening = None
+                opening.done.set()
         return await self._invoker.invoke(invocation)
 
     async def aclose(self) -> None:
@@ -677,6 +693,14 @@ class _DeferredReference(Invoker):
                 {self._name: self.url}, {self._name: invoker}, {self._name: self._directories}, self._timeout
             )
             yield invoker
+
+
+@attrs.define(eq=False)
+class _Opening:
+    """An opening of a deferred reference under way: set once it ends, with the error it failed with."""
+
+    done: anyio.Event = attrs.field(factory=anyio.Event)
+    error: Exception | None = None
 
 
 def _warn_unused(configured: Mapping[str, object], used: Mapping[str, object], where: str, action: str) -> None:

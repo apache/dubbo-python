@@ -21,7 +21,7 @@ import asyncio
 import contextlib
 import os
 import socket
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -30,11 +30,12 @@ from anyio import to_thread
 from kazoo.exceptions import NodeExistsError, NoNodeError
 from v2.nacos import ConfigParam, NacosConfigService
 
-from dubbo.extension import ApplicationScope
+from dubbo.extension import extensions
 from dubbo.protocol.triple import TripleProtocol
-from dubbo.transport.zookeeper import get_zookeeper_client
+from dubbo.transport.zookeeper import ZookeeperClient
 from dubbo.transport.zookeeper.kazoo import KazooZookeeperClient
-from dubbo.url import APPLICATION_SCOPE, URL
+from dubbo.url import URL
+from dubbo.utils.dialer import DialedResource
 
 # The servers a marker needs, by the variable that holds their host:port.
 _SERVERS = {"zookeeper": "DUBBO_TEST_ZOOKEEPER", "nacos": "DUBBO_TEST_NACOS"}
@@ -72,6 +73,8 @@ def nacos_url(nacos, nacos_client) -> str:
 
 async def _write_nacos_config(client: Any, data_id: str, group: str, content: str | None) -> None:
     """Store ``content`` as ``data_id`` in ``group`` without comparing, or delete it for ``None``, through the library of ``client``."""
+    if isinstance(client, DialedResource):
+        client = await client.opened()
     library = client._connected()
     if not isinstance(library, NacosConfigService):
         await (
@@ -142,15 +145,15 @@ class _NodesClient(KazooZookeeperClient):
 
 
 @asynccontextmanager
-async def _zk(address: str) -> AsyncIterator[Any]:
+async def _zk(address: str) -> AsyncGenerator[Any]:
     """Yield a client of ``address`` with the node operations of `_NodesClient`, which disconnects on exit.
 
-    With ``client=memory`` it is the in-memory client, in an application of its own.
+    With ``client=memory`` it is the in-memory client.
     """
     url = URL.parse(address)
     if url.parameters.get("client") == "memory":
-        async with ApplicationScope() as scope:
-            yield await get_zookeeper_client(url.replace(attributes={APPLICATION_SCOPE: scope}))
+        async with extensions.get(ZookeeperClient, "memory")(url) as client:
+            yield client
         return
 
     async with _NodesClient(url) as client:
@@ -176,7 +179,7 @@ class NacosProxy:
         self._host, self._port = host, int(port)
         self._open: set[asyncio.StreamWriter] = set()
         self._servers: list[asyncio.Server] = []
-        self._tasks: set[asyncio.Task[None]] = set()
+        self._tasks: set[asyncio.Task[Any]] = set()
         self._cut = False
         self.address = ""
 
@@ -219,7 +222,9 @@ class NacosProxy:
 
     def _accept(self, offset: int):
         async def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            self._tasks.add(asyncio.current_task())
+            task = asyncio.current_task()
+            assert task is not None
+            self._tasks.add(task)
             try:
                 if self._cut:
                     writer.transport.abort()
@@ -235,7 +240,7 @@ class NacosProxy:
                 )
                 self._open -= {writer, upstream_writer}
             finally:
-                self._tasks.discard(asyncio.current_task())
+                self._tasks.discard(task)
 
         return accept
 

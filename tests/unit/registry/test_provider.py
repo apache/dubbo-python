@@ -53,6 +53,9 @@ class _Registry(InterfaceRegistry):
         finally:
             self.removed.append(url)
 
+    def subscribe(self, interface, *, group, version):
+        raise NotImplementedError("providers only register")
+
     async def aclose(self):
         pass
 
@@ -438,6 +441,44 @@ async def test_what_the_registrations_point_to_closes_after_they_leave(monkeypat
                 pass
 
     assert events == ["unregistered", "metadata closed"]
+
+
+async def test_a_service_that_fails_to_unregister_leaves_the_others_to_unregister_and_the_stop_goes_on(
+    caplog,
+) -> None:
+    released: list[str] = []
+
+    class Failing(_Registry):
+        @asynccontextmanager
+        async def register(self, url):
+            yield
+            released.append(url.path)
+            if url.path == "first":
+                raise OSError("connection loss")
+
+    extensions.register(InterfaceRegistry, "failing", lambda url: Failing(url, [], []))
+    config = DubboConfig(application=ApplicationConfig(name="demo"), shutdown=ShutdownConfig(unregister_wait=0))
+
+    with anyio.fail_after(5):
+        async with ApplicationScope() as scope:
+            attributes = {APPLICATION_SCOPE: scope}
+            registry = URL.parse("failing://registry?register-mode=interface").replace(attributes=attributes)
+            exported = [
+                ExportedService(
+                    name=name,
+                    interface=name,
+                    definition=Service(interface=name, methods=[Method(name="Greet", request=(), response=None)]),
+                    url=URL.parse(f"tri://10.0.0.5:50051/{name}?application=demo").replace(attributes=attributes),
+                    reconfigure=lambda changes: None,
+                    registries=[registry],
+                )
+                for name in ("first", "second")
+            ]
+            async with register_services(config, exported, scope):
+                pass
+
+    assert released == ["first", "second"]
+    assert "Cannot unregister first from registry" in caplog.text
 
 
 class _Log(list):

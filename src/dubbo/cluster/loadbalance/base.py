@@ -16,6 +16,7 @@
 # under the License.
 
 import logging
+import math
 import time
 import typing
 from collections.abc import Callable, Sequence
@@ -115,7 +116,8 @@ class Weights:
     10 minutes by default, weighs in proportion to the time since, and at
     least 1. The settings are read once for each sequence of invokers a
     `PerSequence` keeps. The weights are computed once for each sequence
-    too, and again on each call while a provider of it warms up.
+    too, and again once the weight of a provider of it that warms up steps
+    to the next whole number; the same list is returned in between.
     """
 
     def __init__(self) -> None:
@@ -131,19 +133,22 @@ class _Weighed:
 
     def __init__(self, settings: list[_Settings]) -> None:
         self._settings = settings
-        # None while one warms up.
-        self._weights: list[int] | None = None
+        self._weights: list[int] = []
+        # The time the weight of a provider that warms up next steps; infinite once none does.
+        self._until = -math.inf
 
     def weights(self) -> list[int]:
-        if self._weights is not None:
+        if self._until == math.inf:
             return self._weights
 
         now = time.time()
+        if now < self._until:
+            return self._weights
+
         computed = [_weight(settings, now) for settings in self._settings]
-        weights = [weight for weight, _ in computed]
-        if not any(warming for _, warming in computed):
-            self._weights = weights
-        return weights
+        self._weights = [weight for weight, _ in computed]
+        self._until = min(until for _, until in computed)
+        return self._weights
 
 
 def _weighed(invokers: Sequence[Invoker], method: str) -> _Weighed:
@@ -164,11 +169,12 @@ def _settings(url: URL, method: str) -> _Settings:
     return weight, registered, warmup
 
 
-def _weight(settings: _Settings, now: float) -> tuple[int, bool]:
-    """Return the weight of a provider with ``settings`` at ``now``, and whether it still warms up."""
+def _weight(settings: _Settings, now: float) -> tuple[int, float]:
+    """Return the weight of a provider with ``settings`` at ``now``, and the time it next steps, infinite once warm."""
     weight, registered, warmup = settings
     uptime = now - registered
     if weight == 0 or registered <= 0 or warmup == 0 or uptime >= warmup:
-        return weight, False
+        return weight, math.inf
     # A clock behind that of the provider counts it as just registered.
-    return max(1, min(weight, int(max(uptime, 0) / warmup * weight))), True
+    step = int(max(uptime, 0) / warmup * weight)
+    return max(1, step), registered + (step + 1) * warmup / weight

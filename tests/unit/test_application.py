@@ -26,6 +26,7 @@ from google.protobuf.wrappers_pb2 import StringValue
 
 import dubbo
 from dubbo import Dubbo, RpcError, Status
+from dubbo.application import _DeferredReference
 from dubbo.config import (
     ApplicationConfig,
     ConfigError,
@@ -39,11 +40,14 @@ from dubbo.config import (
     ShutdownConfig,
 )
 from dubbo.config_center import ConfigCenter
-from dubbo.extension import ExtensionError, extensions
+from dubbo.extension import ApplicationScope, ExtensionError, extensions
 from dubbo.filter import Filter
 from dubbo.protocol import Exporter, Protocol
 from dubbo.rpc.context import serving
-from dubbo.rpc.invocation import Invoker
+from dubbo.rpc.definition import Method
+from dubbo.rpc.invocation import Invocation, Invoker
+from dubbo.transport.zookeeper import ZookeeperClient, ZookeeperError
+from dubbo.url import URL
 
 pytestmark = pytest.mark.anyio
 APP = {"application": {"name": "orders"}}
@@ -616,6 +620,28 @@ async def test_a_center_that_cannot_be_reached_holds_startup_once_however_many_r
     assert elapsed == 3
 
 
+async def test_an_unchecked_registry_that_cannot_be_reached_holds_startup_once_however_many_references_it_serves(
+    isolated_extensions,
+):
+    class Unreachable(ZookeeperClient):
+        async def __aenter__(self) -> typing.Self:
+            await anyio.sleep(3)
+            raise ZookeeperError("timed out")
+
+    extensions.register(ZookeeperClient, "unreachable", Unreachable)
+    # The registry also serves as the configuration center and the metadata report.
+    registry = {"address": "zookeeper://127.0.0.1?client=unreachable", "check": False}
+    app = Dubbo({"application": {"name": "orders"}, "registries": {"zk": registry}}, env_prefix=None)
+    for number in range(20):
+        app.refer_generic(f"com.example.Service{number}", config=ReferenceConfig(check=False))
+    started = anyio.current_time()
+
+    async with app:
+        elapsed = anyio.current_time() - started
+
+    assert elapsed == 3
+
+
 USERS = "com.example.UserService"
 
 
@@ -814,6 +840,45 @@ async def test_every_reference_closes_however_it_opened(concurrency, init, isola
             await service.get_user(StringValue(value="alice"))
 
     assert sorted(closed) == ["sample.A", "sample.B"]
+
+
+async def test_calls_that_arrive_while_a_deferred_reference_opens_take_its_failure_and_the_next_opens_again():
+    opened = []
+
+    class NoProvider(Invoker):
+        url = URL(protocol="consumer", path="sample.Users")
+        available = False
+
+        async def invoke(self, invocation):
+            raise AssertionError("no provider takes a call")
+
+        async def aclose(self):
+            pass
+
+    @asynccontextmanager
+    async def factory():
+        opened.append(anyio.current_time())
+        yield NoProvider()
+
+    failed: list[tuple[float, Status]] = []
+    async with ApplicationScope() as scope:
+        reference = _DeferredReference("sample.Users", NoProvider.url, factory, [], 0.5, scope)
+        method = Method(name="get_user", request=(), response=None)
+        invocation = Invocation(interface="sample.Users", method="get_user", definition=method)
+        started = anyio.current_time()
+
+        async def call() -> None:
+            result = await reference.invoke(invocation)
+            assert isinstance(result.error, RpcError)
+            failed.append((anyio.current_time() - started, result.error.status))
+
+        async with anyio.create_task_group() as calls:
+            for _ in range(3):
+                calls.start_soon(call)
+        await call()
+
+    assert [at - started for at in opened] == [0, 0.5]
+    assert failed == [(0.5, Status.UNAVAILABLE)] * 3 + [(1.0, Status.UNAVAILABLE)]
 
 
 async def test_local_unary_calls_use_the_two_filter_chains_without_opening_a_socket(isolated_extensions):

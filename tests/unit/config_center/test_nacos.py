@@ -49,7 +49,7 @@ async def test_a_closed_center_leaves_the_client_it_shares_to_the_application(me
     async with ApplicationScope() as scope:
         url = URL.parse("nacos://n:8848?client=memory").replace(attributes={APPLICATION_SCOPE: scope})
         async with NacosConfigCenter(url) as center:
-            pass
+            assert await center.get("rules", group="dubbo") is None
         [client] = memory_nacos_config.clients
         closed_with_center = client.closed
         with pytest.raises(RuntimeError, match="the configuration center is not connected"):

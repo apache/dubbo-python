@@ -384,9 +384,9 @@ class RegistryConfig:
         dynamic: Use session-bound interface registrations by default.
             False makes them survive a lost session until explicitly removed.
         enable_empty_protection: Override the application default on empty
-            notifications. Explicit removals and initial empty lists stand.
-            The last nonempty notification is held for 30 seconds at most;
-            another empty list does not extend it.
+            notifications. An initial empty list stands; after providers,
+            an empty list holds them for 30 seconds at most, even when the
+            last one left, and another empty list does not extend it.
         file: Local SQLite file for this registry's discovery snapshots.
             Only used for recovery on failure of an optional center.
         simplified: Whether to register only the service and consumer
@@ -1121,7 +1121,7 @@ class ReferenceConfig:
     provider_namespace: str | None = attrs.field(default=None, validator=non_empty)
     provider_port: int | None = attrs.field(default=None, validator=port_number)
     unload_cluster_related: bool | None = attrs.field(default=None, metadata=url_parameter(UNLOAD_CLUSTER_RELATED_KEY))
-    provided_by: tuple[str, ...] | None = attrs.field(default=None, validator=names, metadata=_PROVIDED_BY)
+    provided_by: tuple[str, ...] | None = attrs.field(default=None, validator=[names, non_empty], metadata=_PROVIDED_BY)
     triple: TripleConfig = attrs.field(factory=TripleConfig, metadata=url_nested(TRIPLE_KEY))
     filters: tuple[str, ...] | None = attrs.field(default=None, validator=names, metadata=_REFERENCE_FILTERS)
     attempt_filters: tuple[str, ...] | None = attrs.field(default=None, validator=names, metadata=_ATTEMPT_FILTERS)
@@ -1349,7 +1349,7 @@ class ConsumerConfig:
     provider_namespace: str | None = attrs.field(default=None, validator=non_empty)
     provider_port: int | None = attrs.field(default=None, validator=port_number)
     unload_cluster_related: bool | None = attrs.field(default=None, metadata=url_parameter(UNLOAD_CLUSTER_RELATED_KEY))
-    provided_by: tuple[str, ...] | None = attrs.field(default=None, validator=names, metadata=_PROVIDED_BY)
+    provided_by: tuple[str, ...] | None = attrs.field(default=None, validator=[names, non_empty], metadata=_PROVIDED_BY)
     check_reference_timeout: float | None = attrs.field(default=None, validator=non_negative)
     threads: int | None = attrs.field(default=None, validator=positive, metadata=url_parameter(THREADS_KEY))
     queues: int | None = attrs.field(

@@ -54,7 +54,7 @@ from .cors import ORIGIN, REQUEST_METHOD, Cors
 from .messages import BodyKind
 from .openapi import OpenAPI
 from .router import Found, RestRouter, RouteEntry, WrongMethod
-from .routes import RoutedMethod, ServedRoute
+from .routes import ServedRoute
 from .transcoding import RouteMessages
 
 __all__ = ["RestHandler"]
@@ -219,10 +219,8 @@ class RestHandler:
         self._router = RestRouter(())
         self._retired = RestRouter(())
 
-    def update(self, served: Collection[RoutedMethod], retired: Iterable[RoutedMethod]) -> None:
+    def update(self, served: Collection[ServedMethod], retired: Iterable[ServedMethod]) -> None:
         """Route requests to ``served``, and answer those of ``retired``, whose services are no longer served, with 503.
-
-        Each is a method with the routes it is on.
 
         Raises:
             ValueError: Two methods take the same HTTP method on paths of the
@@ -244,10 +242,10 @@ class RestHandler:
         """Serve the plain HTTP request on ``stream``, whose request headers split into ``fields`` and ``attachments``."""
         await self._serve(_Stream(stream, fields, attachments))
 
-    def _endpoints(self, served: Iterable[RoutedMethod]) -> list[RouteEntry]:
+    def _endpoints(self, served: Iterable[ServedMethod]) -> list[RouteEntry]:
         endpoints = []
-        for method, routes in served:
-            for rest in routes:
+        for method in served:
+            for rest in method.rest_routes:
                 # A method without its own route is on /{interface}/{method} while the default mapping is on.
                 if rest.default and not self._default_mapping:
                     continue

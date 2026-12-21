@@ -19,7 +19,7 @@
 
 import logging
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import attrs
 from multidict import MultiDict
@@ -35,6 +35,9 @@ from dubbo.url import URL
 
 from .formats import messages_for
 from .messages import GrpcMessages, WrappedCodec, grpc_messages, service_messages
+
+if TYPE_CHECKING:
+    from .rest.routes import ServedRoute
 
 __all__ = ["MethodKey", "RequestKey", "ServedMethod", "by_request", "invoke", "served_methods"]
 
@@ -64,6 +67,7 @@ class ServedMethod:
         formats: Enabled media and their local codecs. None keeps legacy dispatch.
         media: The format selected for a single request.
         legacy: The original Wrapper codec for peers spelling Hessian as hessian2.
+        rest_routes: The routes plain HTTP reaches the method on; none while it is off plain HTTP.
     """
 
     service: ServedService
@@ -75,6 +79,7 @@ class ServedMethod:
     media: str | None = None
     legacy: GrpcMessages | None = None
     overloads: Mapping[tuple[str, ...], "ServedMethod"] | None = None
+    rest_routes: tuple["ServedRoute", ...] = ()
 
 
 def served_methods(
