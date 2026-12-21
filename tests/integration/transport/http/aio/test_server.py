@@ -366,7 +366,7 @@ async def test_http3_reads_a_parameter_of_its_own_before_the_shared_one() -> Non
     ],
     ids=["taken", "reserved", "reserved-on-windows"],
 )
-async def test_an_ephemeral_port_taken_for_udp_is_tried_again(monkeypatch, refusal) -> None:
+async def test_an_ephemeral_port_taken_for_udp_is_tried_again_outside_the_range_around_it(monkeypatch, refusal) -> None:
     pytest.importorskip("ngquic")
     from dubbo.transport.http.h3.aio.server import AioH3Connections
 
@@ -374,17 +374,19 @@ async def test_an_ephemeral_port_taken_for_udp_is_tried_again(monkeypatch, refus
         await stream.send_response(((b":status", b"200"),), end_stream=True)
 
     bind = AioH3Connections.bind
-    taken = []
+    taken: list[int] = []
 
-    async def bind_once_taken(self, host, port):
+    # Refuses the first port and the 100 after it, as Windows reserves a range of ports.
+    async def bind_outside_the_range(self, host, port):
         if not taken:
             taken.append(port)
+        if taken[0] <= port < taken[0] + 100:
             raise refusal
         return await bind(self, host, port)
 
-    monkeypatch.setattr(AioH3Connections, "bind", bind_once_taken)
+    monkeypatch.setattr(AioH3Connections, "bind", bind_outside_the_range)
     async with AioHttpServer(url(tls=_SERVER_TLS), h2=h2_ok, h3=h3_ok) as server:
-        assert server.address[1] != taken[0]
+        assert not taken[0] <= server.address[1] < taken[0] + 100
         response, _ = await h2_get(server.address[1], _CLIENT_TLS)
         assert (b"alt-svc", b'h3=":%d"' % server.address[1]) in response
 

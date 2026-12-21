@@ -89,7 +89,7 @@ class AioH2Client(H2Client):
         self._active_connection: AioH2Connection | None = None
         self._draining_connections: set[AioH2Connection] = set()
         # Connects once at a time, waiting between failed attempts.
-        self._dialer = Dialer(self._open_connection, parameters=url.parameters)
+        self._dialer = Dialer.from_parameters(self._open_connection, url.parameters)
         self._closed = False
         self._shutdown: asyncio.Task[None] | None = None
 

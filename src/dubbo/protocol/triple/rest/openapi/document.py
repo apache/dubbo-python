@@ -62,7 +62,7 @@ from dubbo.utils.json import dump_json, load_json
 
 from ...routes import ServedMethod
 from ...streams import Headers
-from ..routes import RoutedMethod, ServedRoute
+from ..routes import ServedRoute
 from . import docs
 from .operation import merge, operation
 from .schemas import REF, Schemas
@@ -238,15 +238,15 @@ class OpenAPI:
             redoc_cdn=parameters.get(_SETTINGS + OPENAPI_REDOC_CDN_KEY, docs.REDOC_CDN).rstrip("/"),
         )
 
-    def update(self, served: Iterable[RoutedMethod], *, default_mapping: bool) -> None:
+    def update(self, served: Iterable[ServedMethod], *, default_mapping: bool) -> None:
         """Describe the routes of ``served``, the routes of methods without their own too while ``default_mapping``."""
         self._served = tuple(
             (method, rest)
-            for method, routes in sorted(served, key=lambda each: (each[0].service.interface, each[0].method.name))
+            for method in sorted(served, key=lambda each: (each.service.interface, each.method.name))
             if (self.groups is None or method.service.group in self.groups)
             and (self.versions is None or method.service.version in self.versions)
             and (self.interfaces is None or method.service.interface in self.interfaces)
-            for rest in routes
+            for rest in method.rest_routes
             if rest.messages is not None and rest.route.include_in_schema and (default_mapping or not rest.default)
         )
         # The document is made again when it is next asked for.

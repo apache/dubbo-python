@@ -16,13 +16,14 @@
 # under the License.
 
 import typing
-from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Self
 
 from dubbo.constants import BACKUP_KEY, CLIENT_KEY, SESSION_KEY, TIMEOUT_KEY
 from dubbo.extension import Resource, extension_point, extensions
 from dubbo.url import URL
+from dubbo.utils.dialer import DialedResource
 from dubbo.utils.net import split_address
 
 __all__ = ["ZookeeperClient", "get_zookeeper_client"]
@@ -137,16 +138,20 @@ async def get_zookeeper_client(url: URL) -> ZookeeperClient:
     """Return the client of the ensemble a registry or configuration center URL names, the same for the same connection in its application.
 
     The ``client`` parameter names the implementation, ``kazoo`` if absent,
-    installed with ``apache-dubbo[zookeeper]``. The application of
-    ``url.scope`` connects it on first use and disconnects it when it stops.
-    URLs that differ only in leaving out the default port 2181 or timeout
-    of 30 seconds share it. Different timeouts require separate clients.
+    installed with ``apache-dubbo[zookeeper]``. URLs that differ only in
+    leaving out the default port 2181 or timeout of 30 seconds share it.
+    Different timeouts require separate clients.
+
+    The client returns at once and connects in the background; the
+    application of ``url.scope`` disconnects it when it stops. An operation
+    waits for the connection under way, and fails with ``ZookeeperError``
+    when it fails. After a failed connection, operations fail at once with
+    its error until the next attempt, 5 seconds later.
 
     Raises:
         ValueError: The URL has no host, a backup has a port that is no
             number, or a time is not positive whole milliseconds.
         ExtensionError: No implementation has the name in ``client``.
-        ZookeeperError: The ensemble cannot be reached.
         RuntimeError: ``url`` belongs to no running application.
     """
     if url.host is None:
@@ -167,4 +172,38 @@ async def get_zookeeper_client(url: URL) -> ZookeeperClient:
         parameters.get(SESSION_KEY),
         parameters.get(TIMEOUT_KEY, "30000"),
     )
-    return await url.scope.share(key, lambda: implementation(url))
+    return await url.scope.share(key, lambda: _SharedClient(url, implementation))
+
+
+class _SharedClient(DialedResource[ZookeeperClient], ZookeeperClient):
+    """A client whose operations wait for the client of ``implementation``, which it opens in the background."""
+
+    def __init__(self, url: URL, implementation: Callable[[URL], ZookeeperClient]) -> None:
+        ZookeeperClient.__init__(self, url)
+        DialedResource.__init__(self, lambda: implementation(url))
+
+    async def get(self, path: str) -> bytes | None:
+        return await (await self.opened()).get(path)
+
+    @asynccontextmanager
+    async def keep_ephemeral(self, path: str, data: bytes = b"") -> AsyncGenerator[None]:
+        async with (await self.opened()).keep_ephemeral(path, data):
+            yield
+
+    @asynccontextmanager
+    async def keep_persistent(self, path: str, data: bytes = b"") -> AsyncGenerator[None]:
+        async with (await self.opened()).keep_persistent(path, data):
+            yield
+
+    async def update(self, path: str, change: Callable[[bytes | None], bytes]) -> None:
+        await (await self.opened()).update(path, change)
+
+    @asynccontextmanager
+    async def watch(self, path: str) -> AsyncGenerator[AsyncIterator[bytes | None]]:
+        async with (await self.opened()).watch(path) as values:
+            yield values
+
+    @asynccontextmanager
+    async def watch_children(self, path: str) -> AsyncGenerator[AsyncIterator[list[str]]]:
+        async with (await self.opened()).watch_children(path) as children:
+            yield children

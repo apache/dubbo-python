@@ -19,6 +19,7 @@ import json
 from types import SimpleNamespace
 from typing import Annotated, Any
 
+import attrs
 import pytest
 from google.protobuf import descriptor_pool, message_factory
 from google.protobuf.descriptor_pb2 import FieldDescriptorProto, FileDescriptorProto
@@ -111,7 +112,7 @@ def _document_of(instance: Any) -> dict[str, Any]:
     openapi = OpenAPI(models=json_serialization.models, path="/docs", info={"title": "t", "version": "1"})
     served = served_methods(service, definition, json_serialization).values()
     openapi.update(
-        [(method, served_routes(definition, method.method, json_serialization)) for method in served],
+        [attrs.evolve(m, rest_routes=served_routes(definition, m.method, json_serialization)) for m in served],
         default_mapping=False,
     )
     return json.loads(openapi.document())
@@ -351,7 +352,9 @@ def _routed(instance: Any, *, group: str = "") -> tuple[JsonSerialization, list[
     )
     json_serialization = JsonSerialization(URL.parse("tri://127.0.0.1:1"))
     served = served_methods(service, definition, json_serialization).values()
-    return json_serialization, [(m, served_routes(definition, m.method, json_serialization)) for m in served]
+    return json_serialization, [
+        attrs.evolve(m, rest_routes=served_routes(definition, m.method, json_serialization)) for m in served
+    ]
 
 
 def test_a_viewer_path_without_its_trailing_slash_is_redirected_to_it() -> None:

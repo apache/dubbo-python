@@ -15,13 +15,14 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from contextlib import suppress
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager, suppress
 
 import anyio
 import pytest
 
 import dubbo.utils.dialer as dialer_module
-from dubbo.utils.dialer import Dialer
+from dubbo.utils.dialer import DialedResource, Dialer
 
 pytestmark = pytest.mark.anyio
 
@@ -51,7 +52,7 @@ async def _until(condition) -> None:
 
 async def test_lazy_connection_and_no_background_reconnection_still_allow_demand() -> None:
     peer = _Peer()
-    dialer = Dialer(peer.connect, parameters={"lazy": "true", "reconnect": "false"})
+    dialer = Dialer.from_parameters(peer.connect, {"lazy": "true", "reconnect": "false"})
     dialer.start()
     await anyio.sleep(1)
     assert dialer.lazy
@@ -70,7 +71,7 @@ async def test_lazy_connection_and_no_background_reconnection_still_allow_demand
 @pytest.mark.parametrize("settings", [{"reconnect.interval": "500"}, {"reconnect": "500"}])
 async def test_a_fixed_interval_replaces_the_retry_backoff(settings) -> None:
     peer = _Peer()
-    dialer = Dialer(peer.connect, parameters=settings)
+    dialer = Dialer.from_parameters(peer.connect, settings)
     assert await dialer.connect() == 1
     dialer.lost()
     await anyio.sleep(0.49)
@@ -280,3 +281,90 @@ async def test_a_closed_dialer_leaves_no_attempt_or_retry_whenever_the_use_befor
         assert await dialer.connect() is None
 
     await cancel_at_every_step(run, check)
+
+
+async def test_with_fail_fast_a_connect_while_the_retry_waits_raises_the_last_failure_without_an_attempt() -> None:
+    peer = _Peer()
+    peer.refuse = True
+    dialer = Dialer(peer.connect, interval=0.5, fail_fast=True)
+    with pytest.raises(ConnectionRefusedError, match="refused 1"):
+        await dialer.connect()
+
+    with pytest.raises(ConnectionRefusedError, match="refused 1"):
+        await dialer.connect()
+    assert peer.attempts == 1
+
+    peer.refuse = False
+    await anyio.sleep(0.5)
+    await anyio.wait_all_tasks_blocked()
+    assert (peer.attempts, dialer.connected) == (2, True)
+    await dialer.aclose()
+
+
+class _Opened:
+    """What `_Opener` opens: the number of its attempt, and whether it is still open."""
+
+    def __init__(self, attempt: int) -> None:
+        self.attempt = attempt
+        self.open = True
+
+
+class _Opener:
+    """Opens a resource in a second, refusing the attempts whose number is in ``refused``, and starts a task group as it does."""
+
+    def __init__(self, refused: set[int]) -> None:
+        self.refused = refused
+        self.opened: list[_Opened] = []
+        self.attempts = 0
+
+    @asynccontextmanager
+    async def open(self) -> AsyncGenerator[_Opened]:
+        self.attempts += 1
+        await anyio.sleep(1)
+        if self.attempts in self.refused:
+            raise ConnectionRefusedError(f"refused {self.attempts}")
+        # A task group must be exited in the task that entered it.
+        async with anyio.create_task_group():
+            opened = _Opened(self.attempts)
+            self.opened.append(opened)
+            try:
+                yield opened
+            finally:
+                opened.open = False
+
+
+async def test_a_dialed_resource_is_shared_and_after_a_failure_fails_at_once_until_the_attempt_5_seconds_later() -> (
+    None
+):
+    opener = _Opener(refused={1})
+    failed: list[tuple[float, str]] = []
+
+    async def get() -> None:
+        try:
+            await resource.opened()
+        except ConnectionRefusedError as error:
+            failed.append((anyio.current_time(), str(error)))
+
+    async with DialedResource(opener.open) as resource:
+        async with anyio.create_task_group() as callers:
+            callers.start_soon(get)
+            callers.start_soon(get)
+        await get()
+        # Within the attempt that starts at 6.
+        await anyio.sleep(5.5)
+        opened = await resource.opened()
+        got_at = anyio.current_time()
+        assert await resource.opened() is opened
+
+    assert failed == [(1, "refused 1")] * 3
+    assert (got_at, opener.attempts, opened.attempt, opened.open) == (7, 2, 2, False)
+
+
+async def test_closing_a_dialed_resource_cancels_the_attempt_under_way_and_leaves_nothing_open() -> None:
+    opener = _Opener(refused=set())
+
+    async with DialedResource(opener.open):
+        await anyio.sleep(0.5)
+
+    await anyio.sleep(1)
+    assert (opener.attempts, opener.opened) == (1, [])

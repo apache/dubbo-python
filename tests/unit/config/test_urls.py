@@ -774,7 +774,7 @@ def test_mesh_service_address_is_independent_of_registry_namespace(monkeypatch):
         assert reference_registries(config, name, SCOPE) == []
 
 
-@pytest.mark.parametrize("apps", [(), ("a", "b"), ("a/b",), ("x.y",)])
+@pytest.mark.parametrize("apps", [None, ("a", "b"), ("a/b",), ("x.y",)])
 def test_mesh_service_names_are_unambiguous_dns_labels(apps):
     config = DubboConfig(consumer=ConsumerConfig(mesh_enable=True, provided_by=apps))
     with pytest.raises(ConfigError, match="mesh"):

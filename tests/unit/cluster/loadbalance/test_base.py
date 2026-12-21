@@ -122,6 +122,22 @@ def test_weights_are_recomputed_for_the_same_providers_while_they_warm_up(monkey
     assert weights.get(providers, "greet") is warmed
 
 
+def test_the_weights_of_warming_providers_stay_the_same_list_until_one_steps(monkeypatch, invokers):
+    now = [6.0]
+    monkeypatch.setattr(base, "time", SimpleNamespace(time=lambda: now[0]))
+    weights = Weights()
+    # Weight 100 over a 10 second warmup steps every 0.1 seconds.
+    providers = invokers("?timestamp=1000&warmup=10000", "")
+    first = weights.get(providers, "greet")
+    now[0] = 6.05
+    unchanged = weights.get(providers, "greet")
+    now[0] = 6.2
+    stepped = weights.get(providers, "greet")
+
+    assert unchanged is first
+    assert (first, stepped) == ([50, 100], [52, 100])
+
+
 def test_a_warming_provider_reads_its_settings_once_for_the_same_providers(monkeypatch, invokers):
     now = [1.0]
     monkeypatch.setattr(base, "time", SimpleNamespace(time=lambda: now[0]))

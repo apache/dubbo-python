@@ -114,8 +114,8 @@ async def test_only_the_latest_keeper_at_an_address_can_remove_the_instance(naco
 @pytest.fixture
 async def config(nacos_url, write_nacos_config):
     data_id, group = f"test/{uuid.uuid4().hex}$x", "dubbo-test"
-    async with ApplicationScope() as scope:
-        client = await get_nacos_config_client(URL.parse(nacos_url).replace(attributes={APPLICATION_SCOPE: scope}))
+    url = URL.parse(nacos_url)
+    async with extensions.get(NacosConfigClient, url.parameters["client"])(url) as client:
         yield client, data_id, group
 
         await write_nacos_config(client, data_id.replace("$", "___").replace("/", "-"), group, None)
