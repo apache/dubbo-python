@@ -1029,3 +1029,18 @@ async def test_explicit_http_media_validation_precedes_dispatch(
         assert impl.cancelled.is_set()
     else:
         assert impl.peer is None
+
+
+async def test_a_service_with_http_media_joins_a_port_that_already_serves_grpc_alone(
+    protocol, impl, export, refer, call
+) -> None:
+    grpc_only = await export(protocol, impl)
+    port = grpc_only.url.port
+    await export(protocol, impl, f"?version=2&tri.content-types=application/grpc,application/json&port={port}")
+    json_body = ((b"content-type", b"application/json"), (b"tri-service-version", b"2"))
+
+    status, _, body = await call(port, b"POST", b"/test.Echo/Say", b'"hi"', headers=json_body)
+    echo = await refer(protocol, grpc_only)
+
+    assert (status, json.loads(body)) == (200, "hi|-")
+    assert await echo.say(StringValue(value="hi")) == StringValue(value="hi|-")

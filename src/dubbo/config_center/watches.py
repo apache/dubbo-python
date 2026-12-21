@@ -17,7 +17,6 @@
 
 """The connection and the watches of a configuration center that the followers of its entries share."""
 
-import copy
 import logging
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
@@ -28,7 +27,7 @@ from anyio.abc import TaskGroup
 
 from dubbo.extension import ExtensionError, Resource
 from dubbo.url import URL
-from dubbo.utils import Latest, SharedWatches, backoff
+from dubbo.utils import Latest, SharedWatches, backoff, copy_error
 
 from .base import ConfigCenter, get_config_center
 
@@ -79,14 +78,10 @@ class ConfigWatches(Resource):
             self._task_group.start_soon(self._connect, self._attempted)
         await self._attempted.wait()
 
-        # 2. Unreachable: each request raises its own copy, so that the shared error gathers no traceback.
+        # 2. Unreachable: each request raises its own copy of the shared error.
         failure = self._failure
         if self._center is None and failure is not None:
-            try:
-                raised = copy.copy(failure)
-            except Exception:
-                raised = failure
-            raise raised from failure.__cause__
+            raise copy_error(failure) from failure.__cause__
         assert self._center is not None
         return self._center
 

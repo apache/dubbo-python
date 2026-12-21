@@ -23,10 +23,12 @@ import pytest
 from dubbo.config import (
     ApplicationConfig,
     ConfigCenterConfig,
+    ConsumerConfig,
     DubboConfig,
     MetadataReportConfig,
     ProtocolConfig,
     ProviderConfig,
+    ReferenceConfig,
     RegistryConfig,
     RegistryMode,
     ServiceConfig,
@@ -34,6 +36,13 @@ from dubbo.config import (
     TripleConfig,
 )
 from dubbo.config.fields import to_url_parameters
+
+
+@pytest.mark.parametrize("config", [ConsumerConfig, ReferenceConfig])
+def test_provided_by_names_an_application_or_is_left_unset(config):
+    # An empty list would find no provider by instance, rather than look the applications up.
+    with pytest.raises(ValueError, match="provided_by"):
+        config(provided_by=())
 
 
 def test_code_construction_validates_without_loading():

@@ -423,6 +423,88 @@ async def test_a_connection_whose_peer_answers_each_heartbeat_at_once_sends_one_
     assert sent == pytest.approx([0.05 * beat for beat in range(1, 21)])
 
 
+class _Writes(_Transport):
+    """Records each write as the list of frames it carried, and the close after them."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.writes: list[Any] = []
+
+    def write(self, data: Any) -> None:
+        self.writes.append([_request_id(bytes(data))])
+
+    def writelines(self, list_of_data: Any) -> None:
+        data = b"".join(bytes(item) for item in list_of_data)
+        frames = []
+        while data:
+            frames.append(_request_id(data))
+            data = data[16 + struct.unpack(">I", data[12:16])[0] :]
+        self.writes.append(frames)
+
+    def close(self) -> None:
+        self.writes.append("closed")
+
+
+def _request_id(frame: bytes) -> int:
+    return struct.unpack(">q", frame[4:12])[0]
+
+
+def _two_way_request(request_id: int) -> bytes:
+    return struct.pack(">HBBqI", 0xDABB, 0xC2, 0, request_id, 1) + b"N"
+
+
+async def test_a_frame_of_the_only_call_under_way_goes_out_at_once() -> None:
+    transport = _Writes()
+    client = _connection(transport, [])
+
+    client.write_frame(0xC0, 0, 1, b"N")
+    _receive(client, struct.pack(">HBBqI", 0xDABB, 0x02, 20, 1, 1) + b"N")
+    client.write_frame(0xC0, 0, 2, b"N")
+
+    assert transport.writes == [[1], [2]]
+    client.connection_lost(None)
+
+
+async def test_requests_beside_others_under_way_go_out_together_but_for_the_first_of_an_iteration() -> None:
+    transport = _Writes()
+    client = _connection(transport, [])
+
+    for request_id in (1, 2, 3, 4):
+        client.write_frame(0xC0, 0, request_id, b"N")
+    gathered = list(transport.writes)
+    await anyio.sleep(0)
+
+    assert gathered == [[1], [2]]
+    assert transport.writes == [[1], [2], [3, 4]]
+    client.connection_lost(None)
+
+
+async def test_responses_beside_others_under_way_go_out_together_with_the_last_of_them() -> None:
+    transport = _Writes()
+    server = _connection(transport, [])
+    _receive(server, b"".join(_two_way_request(request_id) for request_id in (1, 2, 3)))
+
+    server.write_frame(0x00, 20, 2, b"N")
+    server.write_frame(0x00, 20, 1, b"N")
+    gathered = list(transport.writes)
+    server.write_frame(0x00, 20, 3, b"N")
+
+    assert (gathered, transport.writes) == ([], [[2, 1, 3]])
+    server.connection_lost(None)
+
+
+async def test_closing_sends_the_frames_gathered_first() -> None:
+    transport = _Writes()
+    server = _connection(transport, [])
+    _receive(server, b"".join(_two_way_request(request_id) for request_id in (1, 2)))
+
+    server.write_frame(0x00, 20, 1, b"N")
+    server.close()
+
+    assert transport.writes == [[1], "closed"]
+    server.connection_lost(None)
+
+
 async def test_only_a_writer_that_finds_room_writes_once_writing_resumes() -> None:
     connection = _connection(_Transport(), [])
     written: list[int] = []

@@ -16,8 +16,8 @@
 # under the License.
 
 import typing
-from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any, Self, TypeVar
 
 import attrs
@@ -26,6 +26,7 @@ from dubbo.constants import ACCESS_KEY_KEY, BACKUP_KEY, CLIENT_KEY, NAMESPACE_KE
 from dubbo.extension import Resource, extension_point, extensions
 from dubbo.url import URL
 from dubbo.utils import freeze_mapping
+from dubbo.utils.dialer import DialedResource
 
 __all__ = [
     "DEFAULT_GROUP",
@@ -180,18 +181,22 @@ async def get_nacos_naming_client(url: URL) -> NacosNamingClient:
 
     The ``client`` parameter names the implementation: ``asyncnacos`` if
     absent, installed with ``apache-dubbo[nacos]``, or ``nacos-sdk``, the
-    official client, installed with ``apache-dubbo[nacos-sdk]``. The
-    application of ``url.scope`` connects it on first use and disconnects it
-    when it stops. Clients with different timeouts are kept separate.
+    official client, installed with ``apache-dubbo[nacos-sdk]``. Clients with
+    different timeouts are kept separate.
+
+    The client returns at once and connects in the background; the
+    application of ``url.scope`` disconnects it when it stops. An operation
+    waits for the connection under way, and fails with ``NacosError`` when
+    it fails. After a failed connection, operations fail at once with its
+    error until the next attempt, 5 seconds later.
 
     Raises:
         ValueError: The URL has no host, or ``timeout`` is not positive
             whole milliseconds.
         ExtensionError: No implementation has the name in ``client``.
-        NacosError: The server cannot be reached.
         RuntimeError: ``url`` belongs to no running application.
     """
-    return await _share(NacosNamingClient, url)
+    return await _share(NacosNamingClient, _SharedNamingClient, url)
 
 
 async def get_nacos_config_client(url: URL) -> NacosConfigClient:
@@ -199,21 +204,25 @@ async def get_nacos_config_client(url: URL) -> NacosConfigClient:
 
     The ``client`` parameter names the implementation: ``asyncnacos`` if
     absent, installed with ``apache-dubbo[nacos]``, or ``nacos-sdk``, the
-    official client, installed with ``apache-dubbo[nacos-sdk]``. The
-    application of ``url.scope`` connects it on first use and disconnects it
-    when it stops. Clients with different timeouts are kept separate.
+    official client, installed with ``apache-dubbo[nacos-sdk]``. Clients with
+    different timeouts are kept separate.
+
+    The client returns at once and connects in the background; the
+    application of ``url.scope`` disconnects it when it stops. An operation
+    waits for the connection under way, and fails with ``NacosError`` when
+    it fails. After a failed connection, operations fail at once with its
+    error until the next attempt, 5 seconds later.
 
     Raises:
         ValueError: The URL has no host, or ``timeout`` is not positive
             whole milliseconds.
         ExtensionError: No implementation has the name in ``client``.
-        NacosError: The server cannot be reached.
         RuntimeError: ``url`` belongs to no running application.
     """
-    return await _share(NacosConfigClient, url)
+    return await _share(NacosConfigClient, _SharedConfigClient, url)
 
 
-async def _share(point: type[C], url: URL) -> C:
+async def _share(point: type[C], shared: Callable[[URL, Any], Any], url: URL) -> C:
     if url.host is None:
         raise ValueError(f"a Nacos client needs a host: {url}")
 
@@ -231,4 +240,41 @@ async def _share(point: type[C], url: URL) -> C:
         parameters.get(SECRET_KEY_KEY),
         parameters.get(TIMEOUT_KEY),
     )
-    return await url.scope.share(key, lambda: implementation(url))
+    return await url.scope.share(key, lambda: shared(url, implementation))
+
+
+class _SharedNamingClient(DialedResource[NacosNamingClient], NacosNamingClient):
+    """A client whose operations wait for the client of ``implementation``, which it opens in the background."""
+
+    def __init__(self, url: URL, implementation: Callable[[URL], NacosNamingClient]) -> None:
+        NacosNamingClient.__init__(self, url)
+        DialedResource.__init__(self, lambda: implementation(url))
+
+    @asynccontextmanager
+    async def keep_registered(self, service: str, group: str, instance: NacosInstance) -> AsyncGenerator[None]:
+        async with (await self.opened()).keep_registered(service, group, instance):
+            yield
+
+    @asynccontextmanager
+    async def watch(self, service: str, group: str) -> AsyncGenerator[AsyncIterator[list[NacosInstance]]]:
+        async with (await self.opened()).watch(service, group) as instances:
+            yield instances
+
+
+class _SharedConfigClient(DialedResource[NacosConfigClient], NacosConfigClient):
+    """A client whose operations wait for the client of ``implementation``, which it opens in the background."""
+
+    def __init__(self, url: URL, implementation: Callable[[URL], NacosConfigClient]) -> None:
+        NacosConfigClient.__init__(self, url)
+        DialedResource.__init__(self, lambda: implementation(url))
+
+    async def get(self, data_id: str, group: str) -> str | None:
+        return await (await self.opened()).get(data_id, group)
+
+    async def update(self, data_id: str, group: str, change: Callable[[str | None], str]) -> None:
+        await (await self.opened()).update(data_id, group, change)
+
+    @asynccontextmanager
+    async def watch(self, data_id: str, group: str) -> AsyncGenerator[AsyncIterator[str | None]]:
+        async with (await self.opened()).watch(data_id, group) as contents:
+            yield contents

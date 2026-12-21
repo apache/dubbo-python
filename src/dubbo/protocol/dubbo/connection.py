@@ -171,7 +171,10 @@ class DubboConnection(asyncio.BufferedProtocol):
     itself `readonly` while the provider says it takes no calls. It
     closes once nothing has been read for ``idle_timeout`` seconds, or once
     the header of a frame has not arrived whole ``header_timeout`` seconds
-    after its first byte. With
+    after its first byte. A frame goes out at once while its call is the
+    only two-way call on the connection not yet answered; with others, the
+    frames of a loop iteration go out together at its end, but for the first
+    request, which goes at once so that the provider starts on it. With
     ``heartbeat``, it sends a heartbeat after that many seconds without
     reading, or without writing. A frame that does not start with the Dubbo magic, or
     a request whose body is larger than ``max_body`` bytes, closes it; a
@@ -243,6 +246,10 @@ class DubboConnection(asyncio.BufferedProtocol):
         self._closed = anyio.Event()
         self._writable = anyio.Event()
         self._writable.set()
+        # Two-way requests sent or received and not yet answered.
+        self._unanswered = 0
+        # The frames that go out together at the end of this loop iteration; None while none is to.
+        self._gathered: list[bytes] | None = None
 
     @property
     def closed(self) -> bool:
@@ -264,8 +271,35 @@ class DubboConnection(asyncio.BufferedProtocol):
         if serialization_id is None:
             serialization_id = self._serialization_id
         header = _HEADER.pack(DUBBO_MAGIC, flags | serialization_id, status, request_id, len(body))
-        self._transport.write(header + body)
         self._last_write = self._loop.time()
+        # 1. A frame of the only call under way, or an event, goes at once, after those gathered.
+        if flags & _FLAG_EVENT:
+            alone = True
+        elif flags & FLAG_REQUEST:
+            if flags & FLAG_TWO_WAY:
+                self._unanswered += 1
+            alone = self._unanswered <= 1
+        else:
+            self._unanswered = max(self._unanswered - 1, 0)
+            alone = self._unanswered == 0
+        gathered = self._gathered
+        if alone:
+            if gathered:
+                gathered += (header, body)
+                self._gathered = []
+                self._transport.writelines(gathered)
+            else:
+                self._transport.write(header + body)
+            return
+
+        # 2. Otherwise frames gather until the end of the iteration, but for its first request.
+        if gathered is None:
+            gathered = self._gathered = []
+            self._loop.call_soon(self._flush)
+            if flags & FLAG_REQUEST:
+                self._transport.write(header + body)
+                return
+        gathered += (header, body)
 
     def announce_shutdown(self) -> None:
         """Tell the consumer that this provider stops taking calls."""
@@ -281,6 +315,7 @@ class DubboConnection(asyncio.BufferedProtocol):
             await self._writable.wait()
 
     def close(self) -> None:
+        self._flush()
         self._transport.close()
 
     def abort(self) -> None:
@@ -425,6 +460,10 @@ class DubboConnection(asyncio.BufferedProtocol):
         self._deliver(flags, status, request_id, body)
 
     def _deliver(self, flags: int, status: int, request_id: int, body: bytes | None) -> None:
+        if not flags & FLAG_REQUEST:
+            self._unanswered = max(self._unanswered - 1, 0)
+        elif flags & FLAG_TWO_WAY:
+            self._unanswered += 1
         try:
             self._on_frame(self, flags, status, request_id, body)
         except Exception:
@@ -454,6 +493,11 @@ class DubboConnection(asyncio.BufferedProtocol):
         elif event == _WRITABLE:
             _logger.info("The provider at %s takes calls again on this connection", self.peer)
             self.readonly = False
+
+    def _flush(self) -> None:
+        gathered, self._gathered = self._gathered, None
+        if gathered and not self._transport.is_closing():
+            self._transport.writelines(gathered)
 
     def _make_room(self, current: bytearray) -> None:
         """Move the received bytes to the front of ``current``, the connection's buffer, growing it as they come.

@@ -23,10 +23,9 @@ from dubbo.rpc.definition import Method, RpcType, Service
 from dubbo.rpc.rest import HttpRoute
 from dubbo.serialization.json import JsonSerialization
 
-from ..routes import ServedMethod
 from .transcoding import RouteMessages, route_messages
 
-__all__ = ["RoutedMethod", "ServedRoute", "served_routes"]
+__all__ = ["ServedRoute", "served_routes"]
 
 _BUILT_IN = "it is built into the protocol"
 
@@ -47,10 +46,6 @@ class ServedRoute:
     default: bool
     messages: RouteMessages | None
     unbound: str = ""
-
-
-# A served method with the routes plain HTTP reaches it on.
-RoutedMethod = tuple[ServedMethod, tuple[ServedRoute, ...]]
 
 
 def served_routes(

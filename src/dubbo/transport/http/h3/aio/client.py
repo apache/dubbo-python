@@ -88,7 +88,7 @@ class AioH3Client(H3Client):
         self._endpoints: set[AioQuicEndpoint] = set()
         self._active_connection: AioH3Connection | None = None
         self._draining_connections: set[AioH3Connection] = set()
-        self._dialer = Dialer(self._open_connection, parameters=url.parameters)
+        self._dialer = Dialer.from_parameters(self._open_connection, url.parameters)
         self._closed = False
         self._shutdown: asyncio.Task[None] | None = None
 
