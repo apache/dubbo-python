@@ -17,9 +17,11 @@
 
 import bisect
 import hashlib
-from collections.abc import Sequence
+import math
+from collections.abc import Iterator, Sequence
 
-from dubbo.constants import HASH_ARGUMENTS_KEY, HASH_NODES_KEY
+from dubbo.constants import HASH_ARGUMENTS_KEY, HASH_ATTACHMENT_KEY, HASH_BALANCE_FACTOR_KEY, HASH_NODES_KEY
+from dubbo.filter.activecount import active_counts
 from dubbo.rpc.invocation import Invocation, Invoker
 from dubbo.url import URL
 from dubbo.utils.converters import to_text
@@ -49,9 +51,26 @@ class ConsistentHashLoadBalance(LoadBalance):
     an index beyond the arguments adds nothing. Weights play no part. A ring
     is built for each sequence of invokers a `PerSequence` keeps.
 
+    ``{method}.hash.attachment``, else ``hash.attachment``, names an
+    attachment whose value is the key instead, the first one if it repeats;
+    a call without it is hashed by its arguments.
+
+    ``{method}.hash.balance.factor``, else ``hash.balance.factor``, bounds
+    the load of each provider, as consistent hashing with bounded loads
+    does (https://arxiv.org/abs/1608.01350); without it, nothing does. A
+    call goes to the first provider, from the point of its key on, whose
+    calls of the method under way are below the factor times their average
+    over the providers, this call included, rounded up. The calls under way
+    are those the application makes, in the ``ActiveCounts`` of its scope,
+    which the filter of each attempt on a provider counts while a factor is
+    set.
+
     Raises:
-        ValueError: ``hash.nodes`` is below 4, or ``hash.arguments`` holds
-            something other than integers.
+        ValueError: ``hash.nodes`` is below 4, ``hash.arguments`` holds
+            something other than integers, or ``hash.balance.factor`` is no
+            finite number of at least 1.
+        RuntimeError: A factor is set, and no application made the URL of
+            the reference.
     """
 
     def __init__(self, url: URL) -> None:
@@ -61,17 +80,40 @@ class ConsistentHashLoadBalance(LoadBalance):
             raise ValueError(f"{HASH_NODES_KEY} must be at least 4")
         self._arguments = url.get_parameter(HASH_ARGUMENTS_KEY, _indexes, _ARGUMENTS)
         self._method_arguments = url.get_method_parameters(HASH_ARGUMENTS_KEY, _indexes)
+        self._attachment = url.parameters.get(HASH_ATTACHMENT_KEY)
+        self._method_attachments = url.get_method_parameters(HASH_ATTACHMENT_KEY, str)
+        self._factor = url.get_parameter(HASH_BALANCE_FACTOR_KEY, _balance_factor, None)
+        self._method_factors = url.get_method_parameters(HASH_BALANCE_FACTOR_KEY, _balance_factor)
+        self._counts = active_counts(url) if self._factor is not None or self._method_factors else None
         self._rings = PerSequence(lambda invokers, method: _Ring(invokers, self._method_nodes.get(method, self._nodes)))
 
     def select(self, invokers: Sequence[Invoker], invocation: Invocation) -> Invoker:
         if len(invokers) == 1:
             return invokers[0]
 
+        # 1. The key: the attachment, else the arguments.
         method = invocation.method
-        arguments = invocation.arguments
-        indexes = self._method_arguments.get(method, self._arguments)
-        key = "".join(to_text(arguments[index]) for index in indexes if 0 <= index < len(arguments))
-        return self._rings.get(invokers, method).get(key)
+        name = self._method_attachments.get(method, self._attachment)
+        attachment = invocation.attachments.get(name) if name else None
+        if attachment is not None:
+            key = to_text(attachment)
+        else:
+            arguments = invocation.arguments
+            indexes = self._method_arguments.get(method, self._arguments)
+            key = "".join(to_text(arguments[index]) for index in indexes if 0 <= index < len(arguments))
+
+        # 2. Without a factor, the owner of the key.
+        ring = self._rings.get(invokers, method)
+        counts = self._counts
+        if counts is None or (factor := self._method_factors.get(method, self._factor)) is None:
+            return ring.get(key)
+
+        # 3. With one, the first provider from there on below the bound, which a whole number is below exactly when it
+        # is below the bound rounded up. One always is: were all at factor * (total + 1) / n or above, with a factor
+        # of at least 1, their calls would add up to total + 1 or more.
+        active = {id(provider): counts.get(provider.url, method) for provider in ring.providers}
+        bound = factor * (sum(active.values()) + 1) / len(active)
+        return next(provider for provider in ring.walk(key) if active[id(provider)] < bound)
 
 
 class _Ring:
@@ -88,11 +130,23 @@ class _Ring:
 
         self._points = sorted(owners)
         self._owners = [owners[point] for point in self._points]
+        # Each provider that owns a point; of two at one address, only the later does.
+        self.providers = tuple({id(owner): owner for owner in self._owners}.values())
 
     def get(self, key: str) -> Invoker:
         """Return the owner of the first point at or after the point of ``key``, wrapping around."""
         index = bisect.bisect_left(self._points, _point(_md5(key), 0))
         return self._owners[index % len(self._points)]
+
+    def walk(self, key: str) -> Iterator[Invoker]:
+        """Yield each provider once, in the order their points follow that of ``key``, the one `get` returns first."""
+        start = bisect.bisect_left(self._points, _point(_md5(key), 0))
+        seen: set[int] = set()
+        for index in range(start, start + len(self._owners)):
+            owner = self._owners[index % len(self._owners)]
+            if id(owner) not in seen:
+                seen.add(id(owner))
+                yield owner
 
 
 def _md5(text: str) -> bytes:
@@ -105,3 +159,10 @@ def _point(digest: bytes, number: int) -> int:
 
 def _indexes(value: str) -> tuple[int, ...]:
     return tuple(int(index) for index in value.split(","))
+
+
+def _balance_factor(value: str) -> float:
+    factor = float(value)
+    if not 1 <= factor < math.inf:
+        raise ValueError(f"must be a finite number of at least 1, not {value!r}")
+    return factor

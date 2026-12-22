@@ -53,6 +53,13 @@ Here `roundrobin` alternates between the fast and the slow provider, while
 `leastactive`, with eight calls at a time, sends most calls to the fast one:
 calls finish there sooner, so it has fewer under way.
 
+`consistenthash` can choose by an attachment instead, such as a session, and
+keep a popular key from overloading its provider. Two entries in the
+`parameters` of the reference set this: `hash.attachment` names the
+attachment, and `hash.balance.factor`, such as `1.25`, limits the calls a
+provider has under way to that multiple of the average, beyond which a call
+goes to the next provider.
+
 ### Clusters
 
 | Name | On a failed attempt |

@@ -48,7 +48,7 @@ from .rest import (
     put,
     route,
 )
-from .stream import BidiStream, ClientStream, ReceiveStream, SendStream, ServerStream, Stream
+from .stream import BidiStream, ClientStream, ReceiveStream, SendStream, ServerStream, Stream, StreamWrapper
 
 __all__ = [
     "BidiStream",
@@ -77,6 +77,7 @@ __all__ = [
     "ServerStream",
     "Service",
     "Stream",
+    "StreamWrapper",
     "delete",
     "get",
     "get_definition",
