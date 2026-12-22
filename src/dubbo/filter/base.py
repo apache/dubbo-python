@@ -67,8 +67,10 @@ class Filter(typing.Protocol):
                 finally:
                     observe(self._service, invocation.method, time.monotonic() - start)
 
-    On the calling side, a streaming call returns once it has opened; on the
-    serving side, once its handler has returned.
+    On the calling side, a streaming call returns once it has opened, with
+    the stream in ``Result.value``; to follow it further, put a
+    `dubbo.StreamWrapper` around the stream there. On the serving side, it
+    returns once its handler has returned.
     """
 
     def __init__(self, url: URL) -> None: ...

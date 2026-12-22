@@ -30,6 +30,7 @@ from dubbo.constants import (
     AUTH_KEY,
     DEPRECATED_KEY,
     EXECUTES_KEY,
+    HASH_BALANCE_FACTOR_KEY,
     LEAST_ACTIVE_LOADBALANCE,
     LOADBALANCE_KEY,
     SERVICE_FILTER_KEY,
@@ -90,7 +91,9 @@ _ATTEMPT = (
     _Added("auth", AUTH_KEY, boolean, SigningFilter),
     _Added("deprecated", DEPRECATED_KEY, is_true, DeprecatedFilter, forced=False),
     _Added("actives", ACTIVES_KEY, int, ActivesFilter),
+    # These load balances choose by the calls under way, which this filter counts for them.
     _Added("leastactive", LOADBALANCE_KEY, lambda name: name == LEAST_ACTIVE_LOADBALANCE, ActiveCountFilter),
+    _Added("consistenthash", HASH_BALANCE_FACTOR_KEY, str, ActiveCountFilter),
 )
 
 
@@ -111,9 +114,9 @@ def create_attempt_filters(url: URL) -> list[Filter]:
     First come those its settings add: ``auth`` signs the attempt,
     ``deprecated`` warns of the methods the provider deprecates,
     ``actives`` limits the calls made to it at once, and the
-    ``leastactive`` load balance counts those under way, which ``actives``
-    counts too; then those ``reference.attempt-filter`` names, as `_create`
-    orders them.
+    ``leastactive`` load balance and ``hash.balance.factor`` count those
+    under way, once, which ``actives`` counts too; then those
+    ``reference.attempt-filter`` names, as `_create` orders them.
     """
     return _create(_ATTEMPT, url, ATTEMPT_FILTER_KEY)
 
@@ -166,15 +169,16 @@ def _create(table: Sequence[_Added], url: URL, key: str) -> list[Filter]:
     """
     names = url.get_parameter(key, comma_separated, ())
     excluded = {name[1:] for name in names if name.startswith("-")}
-    # 1. The filters the settings add; the one that limits the calls under way counts them too.
+    # 1. The filters the settings add, only the first of those that count the calls under way: ActivesFilter, which
+    # limits them too, comes before the others.
     added = [
         row
         for row in table
         if url.get_parameter(row.key, row.convert, None)
         or any(url.get_method_parameters(row.key, row.convert).values())
     ]
-    if any(row.name == "actives" for row in added):
-        added = [row for row in added if row.name != "leastactive"]
+    counting = [row for row in added if row.create in (ActivesFilter, ActiveCountFilter)]
+    added = [row for row in added if row not in counting[1:]]
 
     # 2. A name removes only what neither authenticates nor limits.
     for row in added:

@@ -15,8 +15,11 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import asyncio
+import contextlib
 import socket
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from typing import Any
 
 import anyio
 import grpc
@@ -26,10 +29,13 @@ from google.protobuf.wrappers_pb2 import StringValue
 import dubbo
 from dubbo import RpcError, Status
 from dubbo._proto.google.rpc.status_pb2 import Status as StatusMessage
+from dubbo.extension import ApplicationScope
+from dubbo.filter import chain_filters
+from dubbo.filter.activecount import ActiveCountFilter, active_counts
 from dubbo.protocol.triple import TripleError, TripleProtocol
 from dubbo.rpc import Invocation
 from dubbo.rpc.client import proxy
-from dubbo.url import URL
+from dubbo.url import APPLICATION_SCOPE, URL
 
 from .conftest import EchoImpl
 
@@ -228,6 +234,90 @@ async def test_a_stream_ends_with_the_handler_error_after_its_messages(echo) -> 
 async def test_a_stream_without_messages_ends_at_once(echo) -> None:
     async with echo.count(StringValue(value="0")) as events:
         assert [event async for event in events] == []
+
+
+async def _counted(protocol: TripleProtocol, contract: type, port: int) -> tuple[Any, Callable[[], int]]:
+    """Return a reference whose calls are counted, and a function that returns its ``Chat`` calls under way."""
+    url = URL.parse(f"tri://127.0.0.1:{port}/test.Echo").replace(attributes={APPLICATION_SCOPE: ApplicationScope()})
+    invoker = chain_filters(await protocol.refer(url, dubbo.get_definition(contract)), [ActiveCountFilter(url)])
+    return proxy(contract, invoker.invoke), lambda: active_counts(url).get(url, "Chat")
+
+
+async def _finish(chat) -> None:
+    await chat.end()
+    assert [answer async for answer in chat] == []
+
+
+async def _leave(chat) -> None:
+    pass
+
+
+async def _fail(chat) -> None:
+    await chat.send(StringValue(value="fail"))
+    with pytest.raises(RpcError, match="DATA_LOSS"):
+        await chat.receive()
+
+
+async def _time_out(chat) -> None:
+    with anyio.fail_after(0.05):
+        await chat.receive()
+
+
+async def _cancel(chat) -> None:
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await chat.receive()
+
+
+@pytest.mark.parametrize("finish", [_finish, _leave, _fail, _time_out, _cancel])
+async def test_a_stream_counts_as_under_way_until_it_exits_however_it_ends(
+    finish, protocol, echo_contract, echo_impl_type, export
+) -> None:
+    class Failing(echo_impl_type):
+        async def chat(self, stream):
+            async for question in stream:
+                if question.value == "fail":
+                    raise RpcError(Status.DATA_LOSS, "stopped")
+                await stream.send(question)
+
+    exporter = await export(protocol, Failing())
+    echo, under_way = await _counted(protocol, echo_contract, exporter.url.port)
+
+    with contextlib.suppress(TimeoutError):
+        async with echo.chat() as chat:
+            await chat.send(StringValue(value="q"))
+            await chat.receive()
+            during = under_way()
+            await finish(chat)
+
+    assert (during, under_way()) == (1, 0)
+
+
+async def test_a_stream_whose_connection_is_lost_no_longer_counts_as_under_way(protocol, echo_contract) -> None:
+    transports: list[asyncio.WriteTransport] = []
+
+    class Silent(asyncio.Protocol):
+        """Opens an HTTP/2 connection with an empty SETTINGS frame, and answers nothing."""
+
+        def connection_made(self, transport: asyncio.BaseTransport) -> None:
+            assert isinstance(transport, asyncio.WriteTransport)
+            transport.write(b"\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+            transports.append(transport)
+
+    async def lose_connection() -> None:
+        async with echo.chat() as chat:
+            during.append(under_way())
+            for transport in transports:
+                transport.abort()
+            await chat.receive()
+
+    during: list[int] = []
+    async with await asyncio.get_running_loop().create_server(Silent, "127.0.0.1", 0) as server:
+        echo, under_way = await _counted(protocol, echo_contract, server.sockets[0].getsockname()[1])
+        with pytest.raises(RpcError) as lost:
+            await lose_connection()
+
+    assert (lost.value.status, during, under_way()) == (Status.UNAVAILABLE, [1], 0)
 
 
 async def test_the_deadline_reaches_the_server(echo, impl, on_time) -> None:
