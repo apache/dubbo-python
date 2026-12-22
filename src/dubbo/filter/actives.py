@@ -41,8 +41,8 @@ class ActivesFilter(Filter):
     then fails with ``UNAVAILABLE``. Every call counts as under way in the
     ``ActiveCounts`` of the application, as ``ActiveCountFilter`` counts, so
     that the limit holds across the invokers made again for the provider
-    and across the references of the application. A streaming call counts
-    until it opens.
+    and across the references of the application. A streaming call takes
+    room only until it opens, though it counts until its stream exits.
 
     Raises:
         RuntimeError: No application made ``url``.
@@ -61,7 +61,8 @@ class ActivesFilter(Filter):
         limit = self._limits.get(method, self._default)
         if limit <= 0:
             with self._counts.counting(self._url, method):
-                return await call_next(invocation)
+                result = await call_next(invocation)
+            return self._counts.count_stream(self._url, invocation, result)
 
         unary = invocation.definition.rpc_type is RpcType.UNARY
         timeout = method_timeout(self._url, method) if unary else self._timeouts.get(method, self._timeout)
@@ -86,4 +87,5 @@ class ActivesFilter(Filter):
             )
 
         with self._counts.counting(self._url, method):
-            return await call_next(invocation)
+            result = await call_next(invocation)
+        return self._counts.count_stream(self._url, invocation, result)

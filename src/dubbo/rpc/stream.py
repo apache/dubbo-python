@@ -18,11 +18,19 @@
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from types import TracebackType
-from typing import Generic, Self, TypeVar
+from typing import Any, Generic, Self, TypeVar
 
 from dubbo.exceptions import EndOfStream
 
-__all__ = ["BidiStream", "ClientStream", "ReceiveStream", "SendStream", "ServerStream", "Stream"]
+__all__ = [
+    "BidiStream",
+    "ClientStream",
+    "ReceiveStream",
+    "SendStream",
+    "ServerStream",
+    "Stream",
+    "StreamWrapper",
+]
 
 T_contra = TypeVar("T_contra", contravariant=True)
 T_co = TypeVar("T_co", covariant=True)
@@ -145,3 +153,48 @@ class BidiStream(Stream[T_contra, T_co], _Requests, _Call, ABC):
     Once the server ends the call, sends are dropped; ``receive`` reports
     how the call ended, and every send after that fails as it did.
     """
+
+
+class StreamWrapper(BidiStream[Any, Any], ClientStream[Any, Any], ServerStream[Any]):
+    """A streaming call as its caller holds it, which passes everything on to the ``stream`` it wraps.
+
+    Subclass it and override what you observe or change; a filter on the
+    calling side puts one in `Result.value`. Wrappers nest as filters do,
+    that of the innermost filter around the call itself::
+
+        class Counted(StreamWrapper):
+            received = 0
+
+            async def receive(self) -> Any:
+                message = await super().receive()
+                self.received += 1
+                return message
+    """
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    @property
+    def response_attachments(self) -> Mapping[str, str | bytes]:
+        return self._stream.response_attachments
+
+    async def send(self, message: Any) -> None:
+        await self._stream.send(message)
+
+    async def end(self) -> None:
+        await self._stream.end()
+
+    async def receive(self) -> Any:
+        return await self._stream.receive()
+
+    async def __aenter__(self) -> Self:
+        await self._stream.__aenter__()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self._stream.__aexit__(exc_type, exc, traceback)

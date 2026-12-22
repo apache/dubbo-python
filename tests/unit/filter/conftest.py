@@ -19,7 +19,7 @@ import anyio
 import attrs
 import pytest
 
-from dubbo import Invocation, Invoker, Method, Result
+from dubbo import Invocation, Invoker, Method, Parameter, Result, RpcType
 from dubbo.extension import ApplicationScope
 from dubbo.url import APPLICATION_SCOPE, URL
 
@@ -85,3 +85,33 @@ def call():
         )
 
     return create
+
+
+@pytest.fixture
+def streaming_call():
+    def create(method: str = "watch") -> Invocation:
+        definition = Method(
+            name=method, rpc_type=RpcType.SERVER_STREAM, request=(Parameter(name="name", type=str),), response=str
+        )
+        return Invocation(interface="com.example.UserService", method=method, definition=definition, arguments=("x",))
+
+    return create
+
+
+@attrs.define
+class _Stream:
+    """The stream of an open call, whose exit raises ``error``, if any."""
+
+    error: Exception | None = None
+
+    async def __aenter__(self) -> "_Stream":
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        if self.error is not None:
+            raise self.error
+
+
+@pytest.fixture
+def stream():
+    return _Stream

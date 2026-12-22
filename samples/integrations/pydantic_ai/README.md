@@ -130,6 +130,47 @@ services, as [interop/java](../../interop/java) shows. Here the planner calls
 them at their address; with a registry, it would find them by name, as in
 [FastAPI](../fastapi).
 
+## Serving an agent or a model over Dubbo
+
+Above, the agent uses Dubbo services as its tools. An agent, or the model
+behind it, can also be a Dubbo service itself, which other applications call.
+When such a service runs as several instances, where a call goes affects its
+speed: each turn of a conversation carries the earlier ones, and inference
+engines usually cache what they computed for them. A turn sent to another
+instance computes it again.
+
+Consistent hashing with bounded loads
+([CHWBL](https://arxiv.org/abs/1608.01350)) suits such calls: a conversation
+keeps to one instance, and moves to the next only when that one is too busy.
+With an `Assistant` service, whose `ask` streams its answer:
+
+```python
+reference = ReferenceConfig(
+    urls=("tri://10.0.0.1:50051", "tri://10.0.0.2:50051", "tri://10.0.0.3:50051"),
+    loadbalance="consistenthash",
+    parameters={"hash.attachment": "session-id", "hash.balance.factor": "1.25"},
+)
+assistant = app.refer(Assistant, config=reference)
+
+async with app:
+    with dubbo.outgoing({"session-id": session_id}):
+        async with assistant.ask(question) as answer:
+            async for part in answer:
+                print(part.text, end="")
+```
+
+- `hash.attachment` names the attachment that chooses the instance, so the
+  calls with one `session-id` go to the same one. Without it, the first
+  argument of the call would choose.
+- `hash.balance.factor` limits the calls an instance has under way to that
+  multiple of the average over the instances, here 1.25 times, rounded up. A
+  call beyond the limit goes to the next instance. A streamed answer counts
+  until its stream ends. Without this setting, a conversation never moves
+  because its instance is busy.
+
+The limit counts the calls of this application alone, not those that other
+applications make to the same instances.
+
 ## Next
 
 - [FastAPI](../fastapi): services behind a web application.

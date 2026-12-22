@@ -446,6 +446,42 @@ async def test_least_active_configuration_avoids_a_provider_with_an_inflight_cal
     assert answers == [f"{prefix} 1"] * 2
 
 
+async def test_a_session_leaves_its_provider_only_while_the_balance_factor_finds_it_overloaded(exported_urls):
+    entered, release = anyio.Event(), anyio.Event()
+    async with (
+        _provider(exported_urls, Holding("first", entered, release)) as first,
+        _provider(exported_urls, Holding("second", entered, release)) as second,
+    ):
+        client = _client(
+            [first, second],
+            loadbalance="consistenthash",
+            parameters={"hash.attachment": "session-id", "hash.balance.factor": "1"},
+        )
+        users = client.refer(UserService)
+        held = []
+
+        async def call(id: str) -> str:
+            with dubbo.outgoing({"session-id": "alice"}):
+                return (await users.get_user(StringValue(value=id))).value.removesuffix(f" {id}")
+
+        async def hold():
+            held.append(await call("hold"))
+
+        with anyio.fail_after(5):
+            async with client:
+                before = {await call(str(id)) for id in range(8)}
+                async with anyio.create_task_group() as tasks:
+                    tasks.start_soon(hold)
+                    await entered.wait()
+                    meanwhile = await call("1")
+                    release.set()
+                after = await call("1")
+
+    [owner] = before
+    assert (held, after) == ([owner], owner)
+    assert meanwhile == {"first": "second", "second": "first"}[owner]
+
+
 async def test_export_failure_releases_the_servers_already_opened(exported_urls, isolated_extensions):
     from dubbo.transport.http import HttpServer
     from dubbo.transport.http.aio import AioHttpServer

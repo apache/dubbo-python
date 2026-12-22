@@ -130,6 +130,8 @@ __all__ = [
     "GENERIC_KEY",
     "GROUP_KEY",
     "HASH_ARGUMENTS_KEY",
+    "HASH_ATTACHMENT_KEY",
+    "HASH_BALANCE_FACTOR_KEY",
     "HASH_NODES_KEY",
     "HEADER_TABLE_SIZE_KEY",
     "HEALTH_ENABLED_KEY",
@@ -317,6 +319,8 @@ FORKS_KEY = "forks"  # Providers the forking cluster calls at once.
 GENERIC_KEY = "generic"  # The mode of a call that names its method without a contract, such as "true".
 GROUP_KEY = "group"  # Part of the service identity.
 HASH_ARGUMENTS_KEY = "hash.arguments"  # Indexes of the arguments a call hashes, separated by commas.
+HASH_ATTACHMENT_KEY = "hash.attachment"  # The attachment a call hashes instead of its arguments.
+HASH_BALANCE_FACTOR_KEY = "hash.balance.factor"  # Calls a provider may have under way, as a multiple of the average.
 HASH_NODES_KEY = "hash.nodes"  # Points of each provider on the ring of consistent hashing.
 LAZY_KEY = "lazy"
 LOADBALANCE_KEY = "loadbalance"
