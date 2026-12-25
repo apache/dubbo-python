@@ -25,7 +25,7 @@ _sym_db = _symbol_database.Default()
 from google.api import annotations_pb2 as google_dot_api_dot_annotations__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\rgreeter.proto\x12\x1dorg.apache.dubbo.samples.rest\x1a\x1cgoogle/api/annotations.proto\".\n\x0cHelloRequest\x12\x0c\n\x04name\x18\x01 \x01(\t\x12\x10\n\x08greeting\x18\x02 \x01(\t\"\x1d\n\nHelloReply\x12\x0f\n\x07message\x18\x01 \x01(\t2\x9e\x02\n\x07Greeter\x12\x94\x01\n\x08SayHello\x12+.org.apache.dubbo.samples.rest.HelloRequest\x1a).org.apache.dubbo.samples.rest.HelloReply\"0\x82\xd3\xe4\x93\x02*\x12\x14/v1/greetings/{name}Z\x12\"\r/v1/greetings:\x01*\x12|\n\x05Hello\x12+.org.apache.dubbo.samples.rest.HelloRequest\x1a).org.apache.dubbo.samples.rest.HelloReply\"\x1b\x88\x02\x01\x82\xd3\xe4\x93\x02\x12\x12\x10/v0/hello/{name}b\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\rgreeter.proto\x12\x1dorg.apache.dubbo.samples.rest\x1a\x1cgoogle/api/annotations.proto\".\n\x0cHelloRequest\x12\x0c\n\x04name\x18\x01 \x01(\t\x12\x10\n\x08greeting\x18\x02 \x01(\t\"\x1d\n\nHelloReply\x12\x0f\n\x07message\x18\x01 \x01(\t2\xad\x03\n\x07Greeter\x12\x94\x01\n\x08SayHello\x12+.org.apache.dubbo.samples.rest.HelloRequest\x1a).org.apache.dubbo.samples.rest.HelloReply\"0\x82\xd3\xe4\x93\x02*\x12\x14/v1/greetings/{name}Z\x12\"\r/v1/greetings:\x01*\x12\x8c\x01\n\x0bStreamHello\x12+.org.apache.dubbo.samples.rest.HelloRequest\x1a).org.apache.dubbo.samples.rest.HelloReply\"#\x82\xd3\xe4\x93\x02\x1d\x12\x1b/v1/greetings/{name}:stream0\x01\x12|\n\x05Hello\x12+.org.apache.dubbo.samples.rest.HelloRequest\x1a).org.apache.dubbo.samples.rest.HelloReply\"\x1b\x88\x02\x01\x82\xd3\xe4\x93\x02\x12\x12\x10/v0/hello/{name}b\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -34,6 +34,8 @@ if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
   _globals['_GREETER'].methods_by_name['SayHello']._loaded_options = None
   _globals['_GREETER'].methods_by_name['SayHello']._serialized_options = b'\202\323\344\223\002*\022\024/v1/greetings/{name}Z\022\"\r/v1/greetings:\001*'
+  _globals['_GREETER'].methods_by_name['StreamHello']._loaded_options = None
+  _globals['_GREETER'].methods_by_name['StreamHello']._serialized_options = b'\202\323\344\223\002\035\022\033/v1/greetings/{name}:stream'
   _globals['_GREETER'].methods_by_name['Hello']._loaded_options = None
   _globals['_GREETER'].methods_by_name['Hello']._serialized_options = b'\210\002\001\202\323\344\223\002\022\022\020/v0/hello/{name}'
   _globals['_HELLOREQUEST']._serialized_start=78
@@ -41,5 +43,5 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_HELLOREPLY']._serialized_start=126
   _globals['_HELLOREPLY']._serialized_end=155
   _globals['_GREETER']._serialized_start=158
-  _globals['_GREETER']._serialized_end=444
+  _globals['_GREETER']._serialized_end=587
 # @@protoc_insertion_point(module_scope)

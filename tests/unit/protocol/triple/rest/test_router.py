@@ -24,12 +24,8 @@ def _endpoint(path: str, *methods: str, group: str = "", version: str = "") -> R
     return RouteEntry(path=path, methods=frozenset(methods or ("GET",)), group=group, version=version, target=path)
 
 
-def _segments(path: str) -> list[str]:
-    return path[1:].split("/")
-
-
 def _find(router: RestRouter, path: str, method: str = "GET", group: str | None = None, version: str | None = None):
-    found = router.find(method, _segments(path), group, version)
+    found = router.find(method, path, group, version)
     assert isinstance(found, Found)
     return found.endpoint.target, found.variables
 
@@ -55,8 +51,8 @@ def test_a_text_match_that_lacks_the_method_falls_back_to_a_template() -> None:
 def test_a_path_routed_for_other_methods_is_not_allowed() -> None:
     router = RestRouter([_endpoint("/users/{id}", "GET", "PUT")])
 
-    assert router.find("POST", ["users", "1"], None, None) == WrongMethod(frozenset({"GET", "PUT"}))
-    assert router.find("GET", ["teams", "1"], None, None) is None
+    assert router.find("POST", "/users/1", None, None) == WrongMethod(frozenset({"GET", "PUT"}))
+    assert router.find("GET", "/teams/1", None, None) is None
 
 
 def test_a_trailing_slash_and_empty_segments_are_handled() -> None:
@@ -64,7 +60,7 @@ def test_a_trailing_slash_and_empty_segments_are_handled() -> None:
 
     assert _find(router, "/")[0] == "/"
     assert _find(router, "/users/")[0] == "/users"
-    assert router.find("GET", _segments("/users//x"), None, None) is None
+    assert router.find("GET", "/users//x", None, None) is None
 
 
 @pytest.mark.parametrize(
@@ -89,7 +85,7 @@ def test_only_the_group_and_version_a_request_names_serve_it(group, version, cho
         ]
     )
 
-    found = router.find("GET", ["users"], group, version)
+    found = router.find("GET", "/users", group, version)
 
     assert (None if found is None else (found.endpoint.group, found.endpoint.version)) == chosen
 
@@ -104,19 +100,19 @@ def test_a_path_that_one_service_alone_is_on_is_found_whatever_its_group_and_ver
         ]
     )
 
-    assert router.find("GET", ["users"], None, None) is None
-    assert isinstance(router.find_alone("GET", ["users"]), Found)
-    assert router.find_alone("GET", ["users", "7"]) == WrongMethod(frozenset({"POST"}))
-    assert isinstance(router.find_alone("GET", ["orders", "7"]), Found)
+    assert router.find("GET", "/users", None, None) is None
+    assert isinstance(router.find_alone("GET", "/users"), Found)
+    assert router.find_alone("GET", "/users/7") == WrongMethod(frozenset({"POST"}))
+    assert isinstance(router.find_alone("GET", "/orders/7"), Found)
     # Two services have templates that match the path.
-    assert router.find_alone("GET", ["orders", "new"]) is None
-    assert router.find_alone("GET", ["missing"]) is None
+    assert router.find_alone("GET", "/orders/new") is None
+    assert router.find_alone("GET", "/missing") is None
 
 
 def test_a_trailing_slash_does_not_hide_the_one_service_a_path_is_on() -> None:
     router = RestRouter([_endpoint("/users/{id}", group="g", version="1.0.0")])
 
-    found = router.find_alone("GET", ["users", "7", ""])
+    found = router.find_alone("GET", "/users/7/")
 
     assert isinstance(found, Found)
     assert (found.endpoint.group, found.variables) == ("g", {"id": "7"})
@@ -126,7 +122,7 @@ def test_a_template_of_another_group_gives_way_to_a_wider_one_of_the_request_gro
     router = RestRouter([_endpoint("/users/me", group="admin"), _endpoint("/users/{id}", "GET", "POST")])
 
     assert _find(router, "/users/me")[0] == "/users/{id}"
-    assert router.find("DELETE", ["users", "me"], None, None) == WrongMethod(frozenset({"GET", "POST"}))
+    assert router.find("DELETE", "/users/me", None, None) == WrongMethod(frozenset({"GET", "POST"}))
 
 
 @pytest.mark.parametrize(
@@ -141,10 +137,10 @@ def test_two_endpoints_of_the_same_shape_method_and_service_conflict(first, seco
     RestRouter([_endpoint(first, group="a"), _endpoint(second.rstrip("/") or "/", group="b")])
 
 
-def test_a_decoded_slash_stays_within_its_segment() -> None:
+def test_an_encoded_slash_stays_within_its_segment() -> None:
     router = RestRouter([_endpoint("/files/a/b"), _endpoint("/files/{name}")])
 
-    found = router.find("GET", ["files", "a/b"], None, None)
+    found = router.find("GET", "/files/a%2Fb", None, None)
 
     assert isinstance(found, Found)
     assert (found.endpoint.path, found.variables) == ("/files/{name}", {"name": "a/b"})
@@ -174,6 +170,127 @@ def test_json_suffix_is_a_fallback_and_strict_slashes_keep_the_root():
     assert _find(router, "/")[0] == "/"
     assert _find(router, "/doc.json")[0] == "/doc.json"
     assert _find(router, "/image.json")[0] == "/image"
-    assert _find(router, "/users/Zoë.json")[1] == {"id": "Zoë.json"}
-    assert router.find_alone("GET", ["doc", ""]) is None
-    assert router.find("GET", ["image.xml"], None, None) is None
+    assert _find(router, "/users/Zo%C3%AB.json")[1] == {"id": "Zoë.json"}
+    assert router.find_alone("GET", "/doc/") is None
+    assert router.find("GET", "/image.xml", None, None) is None
+
+
+def test_a_verb_is_what_follows_the_last_colon_of_the_last_segment() -> None:
+    router = RestRouter([_endpoint("/tasks/{id}:cancel", "POST"), _endpoint("/message:send", "POST")])
+
+    assert _find(router, "/tasks/7:cancel", "POST") == ("/tasks/{id}:cancel", {"id": "7"})
+    assert _find(router, "/tasks/a:b:cancel", "POST") == ("/tasks/{id}:cancel", {"id": "a:b"})
+    assert _find(router, "/message:send", "POST") == ("/message:send", {})
+    assert router.find("POST", "/tasks/:cancel", None, None) is None
+    assert router.find("POST", "/tasks:cancel/7", None, None) is None
+
+
+def test_a_path_whose_verb_no_template_has_is_matched_whole() -> None:
+    router = RestRouter([_endpoint("/tasks/{id}:cancel", "POST"), _endpoint("/tasks/{id}", "POST")])
+
+    assert _find(router, "/tasks/7:cancel", "POST")[0] == "/tasks/{id}:cancel"
+    assert _find(router, "/tasks/7:start", "POST") == ("/tasks/{id}", {"id": "7:start"})
+    assert _find(router, "/tasks/7", "POST") == ("/tasks/{id}", {"id": "7"})
+
+
+def test_an_encoded_colon_starts_no_verb() -> None:
+    router = RestRouter([_endpoint("/tasks/{id}:cancel"), _endpoint("/tasks/{id}")])
+
+    assert _find(router, "/tasks/7%3Acancel") == ("/tasks/{id}", {"id": "7:cancel"})
+    assert _find(router, "/tasks/a%3Ab:cancel") == ("/tasks/{id}:cancel", {"id": "a:b"})
+
+
+def test_a_verb_template_that_lacks_the_method_gives_way_to_one_without_a_verb() -> None:
+    router = RestRouter([_endpoint("/tasks/{id}:cancel", "POST"), _endpoint("/tasks/{id}", "GET")])
+
+    assert _find(router, "/tasks/7:cancel", "GET") == ("/tasks/{id}", {"id": "7:cancel"})
+    assert router.find("DELETE", "/tasks/7:cancel", None, None) == WrongMethod(frozenset({"GET", "POST"}))
+
+
+def test_a_variable_with_a_pattern_takes_its_segments_as_one_value() -> None:
+    router = RestRouter([_endpoint("/v1/{name=projects/*/topics/*}"), _endpoint("/v1/{parent=projects/*}/topics:list")])
+
+    assert _find(router, "/v1/projects/p1/topics/t1") == (
+        "/v1/{name=projects/*/topics/*}",
+        {"name": "projects/p1/topics/t1"},
+    )
+    assert _find(router, "/v1/projects/p1/topics:list")[1] == {"parent": "projects/p1"}
+    assert router.find("GET", "/v1/folders/p1/topics/t1", None, None) is None
+
+
+def test_an_encoded_slash_stays_encoded_in_a_value_of_several_segments_alone() -> None:
+    router = RestRouter([_endpoint("/a/{name=x/*}"), _endpoint("/b/{name=*}"), _endpoint("/c/{name:path}")])
+
+    assert _find(router, "/a/x/p%2Fq%20r")[1] == {"name": "x/p%2Fq r"}
+    assert _find(router, "/b/p%2Fq")[1] == {"name": "p/q"}
+    assert _find(router, "/c/x/p%2Fq")[1] == {"name": "x/p/q"}
+
+
+def test_a_double_wildcard_takes_the_rest_of_the_path_or_none() -> None:
+    router = RestRouter([_endpoint("/files/{name=**}"), _endpoint("/all/**"), _endpoint("/some/{rest:path}")])
+
+    assert _find(router, "/files/a/b") == ("/files/{name=**}", {"name": "a/b"})
+    assert _find(router, "/files") == ("/files/{name=**}", {"name": ""})
+    assert _find(router, "/files/") == ("/files/{name=**}", {"name": ""})
+    assert _find(router, "/all/x/y") == ("/all/**", {})
+    assert _find(router, "/some/x")[1] == {"rest": "x"}
+    assert router.find("GET", "/some", None, None) is None
+
+
+def test_a_wildcard_outside_a_variable_takes_any_one_segment() -> None:
+    router = RestRouter([_endpoint("/v1/*/items/{id}")])
+
+    assert _find(router, "/v1/shop/items/7") == ("/v1/*/items/{id}", {"id": "7"})
+    assert router.find("GET", "/v1/items/7", None, None) is None
+    assert router.find("GET", "/v1//items/7", None, None) is None
+
+
+def test_text_beats_one_segment_beats_a_rest_of_one_or_more_beats_any_rest() -> None:
+    router = RestRouter([_endpoint("/a/**"), _endpoint("/a/{rest:path}"), _endpoint("/a/*"), _endpoint("/a/b")])
+
+    assert _find(router, "/a/b")[0] == "/a/b"
+    assert _find(router, "/a/c")[0] == "/a/*"
+    assert _find(router, "/a/c/d")[0] == "/a/{rest:path}"
+    assert _find(router, "/a")[0] == "/a/**"
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("/a/{x=b/*}", "/a/b/{y}"),
+        ("/a/*", "/a/{x}"),
+        ("/a/**", "/a/{x=**}"),
+        ("/a/{x}:run", "/a/{y=*}:run"),
+    ],
+)
+def test_templates_that_match_the_same_paths_conflict_however_they_are_written(first, second) -> None:
+    with pytest.raises(ValueError, match="routed twice"):
+        RestRouter([_endpoint(first), _endpoint(second)])
+
+
+def test_a_verb_sets_templates_apart() -> None:
+    router = RestRouter([_endpoint("/a/{x}:run"), _endpoint("/a/{x}:stop"), _endpoint("/a/{x}")])
+
+    assert [_find(router, path)[0] for path in ("/a/1:run", "/a/1:stop", "/a/1")] == [
+        "/a/{x}:run",
+        "/a/{x}:stop",
+        "/a/{x}",
+    ]
+
+
+def test_an_endpoint_of_every_method_gives_way_to_one_that_names_the_method() -> None:
+    router = RestRouter([_endpoint("/pages/{name}", "*"), _endpoint("/pages/{id}", "GET")])
+
+    assert _find(router, "/pages/x", "GET")[0] == "/pages/{id}"
+    assert _find(router, "/pages/x", "DELETE")[0] == "/pages/{name}"
+    assert _find(router, "/pages/x", "PURGE")[0] == "/pages/{name}"
+    with pytest.raises(ValueError, match="routed twice"):
+        RestRouter([_endpoint("/pages/{name}", "*"), _endpoint("/pages/{id}", "*")])
+
+
+def test_the_matching_options_apply_to_a_path_with_a_verb() -> None:
+    router = RestRouter([_endpoint("/Tasks/{id}:Cancel")], case_sensitive=False, suffix=True)
+
+    assert _find(router, "/tasks/7:CANCEL")[1] == {"id": "7"}
+    assert _find(router, "/tasks/7:cancel/")[1] == {"id": "7"}
+    assert _find(router, "/tasks/7:cancel.json")[1] == {"id": "7"}

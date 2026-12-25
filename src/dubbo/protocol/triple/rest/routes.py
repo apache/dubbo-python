@@ -20,7 +20,7 @@
 import attrs
 
 from dubbo.rpc.definition import Method, RpcType, Service
-from dubbo.rpc.rest import HttpRoute
+from dubbo.rpc.rest import ANY_METHOD, HttpRoute
 from dubbo.serialization.json import JsonSerialization
 
 from ..routes import ServedMethod
@@ -37,7 +37,8 @@ class ServedRoute:
 
     Attributes:
         route: The route; for a method without one of its own,
-            ``/{interface}/{method}`` with ``GET`` and ``POST``.
+            ``/{interface}/{method}`` with ``GET`` and ``POST``, which
+            carries a unary method alone.
         default: Whether the route is that of a method without one of its own.
         messages: How the values of the method travel on the route; ``None`` when they cannot.
         unbound: Why the route cannot carry the method, when it cannot.
@@ -79,7 +80,9 @@ def served_routes(
                 raise TypeError(
                     f"{definition.interface}.{method.name} cannot be served on {route.path}: {error}"
                 ) from None
-        if not explicit or any(r.route.path == f"/{path}/{method.name}" and "POST" in r.route.methods for r in routes):
+        if not explicit or any(
+            r.route.path == f"/{path}/{method.name}" and r.route.methods & {"POST", ANY_METHOD} for r in routes
+        ):
             return tuple(routes)
 
     # A method without a route of its own is on the default mapping, which answers 501 when it cannot carry it;
@@ -91,12 +94,9 @@ def served_routes(
         # A built-in method, such as $invoke, is not carried over plain HTTP.
         return (ServedRoute(route=route, default=True, messages=None, unbound=_BUILT_IN),)
     if method.rpc_type is not RpcType.UNARY:
-        return (
-            ServedRoute(
-                route=route, default=True, messages=None, unbound="a streaming method is called over gRPC alone"
-            ),
-        )
+        unbound = "a streaming method is called over gRPC, or a server-streaming one on a route it declares"
+        return (*routes, ServedRoute(route=route, default=True, messages=None, unbound=unbound))
     try:
         return (*routes, ServedRoute(route=route, default=True, messages=route_messages(method, route, json)))
     except TypeError as error:
-        return (ServedRoute(route=route, default=True, messages=None, unbound=str(error)),)
+        return (*routes, ServedRoute(route=route, default=True, messages=None, unbound=str(error)))

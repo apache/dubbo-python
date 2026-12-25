@@ -356,10 +356,16 @@ def test_the_rest_sample_serves_the_routes_its_proto_file_declares():
             call("/v1/greetings/Ann?greeting=Hi"),
             call("/v1/greetings", b'{"name": "Bo"}'),
             call("/v0/hello/Cy"),
+            call("/v1/greetings/Di:stream"),
         ]
         document = json.loads(call("/dubbo/openapi/openapi.json"))
 
-    assert answers == [b'{"message":"Hi, Ann!"}', b'{"message":"Hello, Bo!"}', b'{"message":"Hello, Cy!"}']
+    assert answers == [
+        b'{"message":"Hi, Ann!"}',
+        b'{"message":"Hello, Bo!"}',
+        b'{"message":"Hello, Cy!"}',
+        b"".join(b'data: {"message":"Hello #%d, Di!"}\n\n' % count for count in (1, 2, 3)),
+    ]
     assert document["paths"]["/v0/hello/{name}"]["get"]["deprecated"] is True
 
 
