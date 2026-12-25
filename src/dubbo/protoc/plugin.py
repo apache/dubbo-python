@@ -28,14 +28,14 @@ Their methods take Python names, such as ``say_hello`` for ``SayHello``,
 and the message classes of the ``_pb2`` modules, imported by their
 absolute names, as protoc names them.
 
-A unary method annotated with ``google.api.http`` takes its routes, the
-rule and each of its ``additional_bindings``, as `dubbo.route` declares
-them, with the ``body`` and ``response_body`` of each. A path template
-takes literal segments and variables of one segment, ``{field}``,
-``{field.inner}`` or ``{field=*}``; one with another pattern, such as
-``{name=shelves/*}``, ``*`` or ``**`` outside a variable, or a ``:verb``
-suffix, fails the generation. The rule of a streaming method is left
-out, as routes take unary methods alone. A method with the option
+A unary or server-streaming method annotated with ``google.api.http``
+takes its routes, the rule and each of its ``additional_bindings``, as
+`dubbo.route` declares them, with the path template, the ``body`` and the
+``response_body`` of each as they are written; a ``custom`` pattern routes
+the HTTP method of its ``kind``, every method for ``*``. A rule that is no
+route, such as one whose path template is invalid, fails the generation.
+The rule of a client-streaming or bidirectional method is left out, as
+plain HTTP carries neither. A method with the option
 ``deprecated`` is marked with ``typing_extensions.deprecated``, PEP 702,
 which is ``warnings.deprecated`` from Python 3.13.
 """
@@ -51,7 +51,7 @@ from google.protobuf import descriptor_pool, message_factory
 from google.protobuf.compiler.plugin_pb2 import CodeGeneratorRequest, CodeGeneratorResponse
 from google.protobuf.descriptor_pb2 import FileDescriptorProto, MethodDescriptorProto, ServiceDescriptorProto
 
-from dubbo.rpc.rest import path_segments
+from dubbo.rpc.rest import HttpRoute
 
 __all__ = ["generate", "main"]
 
@@ -60,10 +60,6 @@ _Reference = Callable[[str], str]
 # Returns the google.api.http rule of a method, if it has one.
 _Rules = Callable[[MethodDescriptorProto], Any]
 _HTTP_FILES = ("google/protobuf/descriptor.proto", "google/api/http.proto", "google/api/annotations.proto")
-# A variable of a path template: its field path, and the pattern after "=" when there is one.
-_VARIABLE = re.compile(r"\{([^{}=]*)(?:=([^{}]*))?\}")
-_FIELD_PATH = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
-_VERBS = ("get", "put", "post", "delete", "patch")
 # Where a lowercase letter or digit meets an uppercase one, or an acronym meets the next word, as in GetHTTPStatus.
 _WORD_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
@@ -270,7 +266,7 @@ def _contracts(
         # The decorators both contracts share: the name, the routes, and whether the method is deprecated.
         decorators = [f'    @dubbo.method("{method.name}")']
         rule = rules(method)
-        if rule is not None and not (method.client_streaming or method.server_streaming):
+        if rule is not None and not method.client_streaming:
             try:
                 decorators += _routes(rule)
             except ValueError as error:
@@ -289,8 +285,8 @@ def _routes(rule: Any) -> list[str]:
     """Return the decorators of the routes of the ``google.api.http`` ``rule``: its own, then its additional bindings.
 
     Raises:
-        ValueError: A binding has no pattern, a path template that a route
-            cannot take, or additional bindings of its own.
+        ValueError: A binding has no pattern, is no route, or has additional
+            bindings of its own.
     """
     decorators = [_route(rule)]
     for binding in rule.additional_bindings:
@@ -301,52 +297,29 @@ def _routes(rule: Any) -> list[str]:
 
 
 def _route(rule: Any) -> str:
-    """Return the decorator of the route of one binding of a ``google.api.http`` rule."""
+    """Return the decorator of the route of one binding of a ``google.api.http`` rule.
+
+    Raises:
+        ValueError: The binding has no pattern, or is no route.
+    """
     pattern = rule.WhichOneof("pattern")
     if pattern is None:
         raise ValueError("a binding names no HTTP method and path")
     if pattern == "custom":
-        custom = rule.custom
-        call = f"dubbo.route({_route_path(custom.path)!r}, methods=[{custom.kind.upper()!r}]"
+        path, method = rule.custom.path, rule.custom.kind.upper()
+        call = f"dubbo.route({path!r}, methods=[{method!r}]"
     else:
-        call = f"dubbo.{pattern}({_route_path(getattr(rule, pattern))!r}"
+        path, method = getattr(rule, pattern), pattern
+        call = f"dubbo.{pattern}({path!r}"
     # google.api.http leaves out the body by default, where a route takes the whole message.
-    body = rule.body
+    body = rule.body or None
     if body != "*":
-        call += f", body={body or None!r}"
+        call += f", body={body!r}"
     if response_body := rule.response_body:
         call += f", response_body={response_body!r}"
+    # The route is made here as the decorator makes it, so that a rule that is no route fails the generation.
+    HttpRoute(path=path, methods=[method], body=body, response_body=response_body or None)
     return f"    @{call})"
-
-
-def _route_path(template: str) -> str:
-    """Return the route path of the ``google.api.http`` path ``template``: ``{field}`` for each variable.
-
-    Raises:
-        ValueError: The template has a variable of more than one segment, a
-            wildcard outside a variable, a ``:verb``, or is otherwise no
-            route path.
-    """
-    # A ":" after the last "/" outside a variable starts a verb.
-    if ":" in _VARIABLE.sub("", template).rpartition("/")[2]:
-        raise ValueError(f"{template!r} ends with a :verb, which a route cannot take")
-
-    def variable(match: re.Match[str]) -> str:
-        field, segments = match.groups()
-        if not _FIELD_PATH.fullmatch(field):
-            raise ValueError(f"{template!r} names {field!r}, which is no field path")
-        if segments not in (None, "*"):
-            raise ValueError(f"{template!r} binds {field!r} to {segments!r}; a route takes one segment alone")
-        return "{" + field + "}"
-
-    path = _VARIABLE.sub(variable, template)
-    if any(segment in ("*", "**") for segment in path.split("/")):
-        raise ValueError(f"{template!r} has a wildcard outside a variable, which a route cannot take")
-    try:
-        path_segments(path)
-    except ValueError as error:
-        raise ValueError(str(error)) from None
-    return path
 
 
 def _called(method: MethodDescriptorProto, request: str, response: str) -> tuple[str, list[str], str]:

@@ -52,7 +52,9 @@ _BOOL_VALUE = "google.protobuf.BoolValue"
 class TranscodedMessages:
     """How the request message of one route travels as plain HTTP messages, as ``google.api.http`` maps it, made once for each route.
 
-    The fields the path template names come from those segments; the body
+    The fields the path template names come from those segments, a field
+    whose variable has a pattern, such as ``{name=shelves/*}``, from all of
+    them joined by ``/``; the body
     is the whole message, one field of it or nothing, as the route's
     ``body`` tells; and every other field comes from the query parameter of
     its name, in the proto file or in JSON, with ``.`` between the names of
@@ -67,7 +69,8 @@ class TranscodedMessages:
         body: What the body holds.
         body_field: The field the body holds; ``None`` for the whole
             message.
-        dump_response: Writes the returned value as the JSON of the response.
+        dump_response: Writes the returned value, or each message of a
+            server-streaming method, as the JSON of the response.
     """
 
     message: type[Message]
@@ -177,7 +180,7 @@ class RouteMessages(Protocol):
 
     @property
     def dump_response(self) -> Callable[[Any], bytes]:
-        """Writes the returned value as the JSON of the response."""
+        """Writes the returned value, or each message of a server-streaming method, as the JSON of the response."""
         ...
 
     def arguments(
@@ -192,7 +195,7 @@ class RouteMessages(Protocol):
 
 
 def route_messages(method: Method, route: HttpRoute, json: JsonSerialization) -> RouteMessages:
-    """Return how the values of the unary ``method`` travel as plain HTTP messages on ``route``, bodies in ``json``.
+    """Return how the values of the unary or server-streaming ``method`` travel as plain HTTP messages on ``route``, bodies in ``json``.
 
     A method whose one parameter is a protobuf message, from the body or
     without a `dubbo.Param`, travels as `TranscodedMessages` tells; any

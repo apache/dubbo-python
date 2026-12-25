@@ -354,7 +354,7 @@ class OpenAPIConfig:
 
 @attrs.define(frozen=True, kw_only=True)
 class RestConfig:
-    """Serve the unary methods of Triple over plain HTTP, with JSON.
+    """Serve the unary methods of Triple over plain HTTP, with JSON, and the server-streaming ones on their routes.
 
     ``None`` leaves a value to the protocol.
 

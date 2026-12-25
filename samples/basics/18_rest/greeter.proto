@@ -36,6 +36,13 @@ service Greeter {
     };
   }
 
+  // Greets three times, one reply after another.
+  rpc StreamHello(HelloRequest) returns (stream HelloReply) {
+    // gRPC and Dubbo callers get a stream of messages; on this path, plain
+    // HTTP gets the same replies as server-sent events.
+    option (google.api.http) = {get: "/v1/greetings/{name}:stream"};
+  }
+
   // The route of the first version, kept for the callers that still use it.
   rpc Hello(HelloRequest) returns (HelloReply) {
     option deprecated = true;

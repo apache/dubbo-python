@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Unary calls of Triple services over plain HTTP, with JSON."""
+"""Unary and server-streaming calls of Triple services over plain HTTP, with JSON."""
 
 from .handler import RestHandler
 

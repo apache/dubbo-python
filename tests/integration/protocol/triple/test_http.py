@@ -342,6 +342,14 @@ class AccountsServicer(abc.ABC):
     @abc.abstractmethod
     async def reset(self, id: int) -> str: ...
 
+    @dubbo.post("/{id}:close")
+    @abc.abstractmethod
+    async def close(self, id: int) -> str: ...
+
+    @dubbo.route("/{id}/audit", methods=["*"])
+    @abc.abstractmethod
+    async def audit(self, id: int) -> str: ...
+
     @abc.abstractmethod
     async def count(self) -> int: ...
 
@@ -367,6 +375,12 @@ class AccountsImpl(AccountsServicer):
 
     async def reset(self, id: int) -> str:
         return "a body a 205 response does not carry"
+
+    async def close(self, id: int) -> str:
+        return f"closed {id}"
+
+    async def audit(self, id: int) -> str:
+        return f"audited {id}"
 
     async def count(self) -> int:
         return 3
@@ -426,6 +440,28 @@ async def test_a_reset_content_response_has_no_body(accounts, call) -> None:
     status, _, body = await call(accounts, b"POST", b"/accounts/7/reset")
 
     assert (status, body) == (205, b"")
+
+
+async def test_a_verb_after_the_last_segment_routes_to_its_method_and_an_encoded_colon_does_not(accounts, call) -> None:
+    closed = await call(accounts, b"POST", b"/accounts/7:close")
+    renamed = await call(accounts, b"PUT", b"/accounts/7%3Aclose", b'{"new": "x"}')
+
+    assert (closed[0], json.loads(closed[2])) == (200, "closed 7")
+    # The plain route takes the segment whole, which is no number.
+    assert (renamed[0], json.loads(renamed[2])["detail"][0]["loc"]) == (422, ["path", "id"])
+
+
+async def test_a_path_with_a_verb_allows_the_methods_of_every_route_that_matches_it(accounts, call) -> None:
+    status, headers, _ = await call(accounts, b"OPTIONS", b"/accounts/7:close")
+
+    assert (status, headers[b"allow"]) == (405, b"DELETE, GET, PATCH, POST, PUT")
+
+
+@pytest.mark.parametrize("method", [b"GET", b"DELETE", b"PROPFIND"])
+async def test_a_route_of_every_method_takes_any(accounts, call, method) -> None:
+    status, _, body = await call(accounts, method, b"/accounts/7/audit")
+
+    assert (status, json.loads(body)) == (200, "audited 7")
 
 
 async def test_an_encoded_slash_stays_within_its_path_segment(accounts, call) -> None:

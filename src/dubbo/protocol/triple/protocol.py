@@ -73,11 +73,11 @@ class TripleProtocol(Protocol):
     port 50051.
 
     With ``triple.rest.enabled=true``, a server also answers plain HTTP
-    requests, over HTTP/1.1, HTTP/2 and HTTP/3, to its unary methods,
-    whatever their serialization: with JSON
-    on ``/{interface}/{method}`` by ``GET`` or ``POST``, or on the route
-    `dubbo.route` declares, as `dubbo.protocol.triple.rest.handler.RestHandler`
-    describes.
+    requests, over HTTP/1.1, HTTP/2 and HTTP/3, whatever the serialization:
+    to its unary methods with JSON, on ``/{interface}/{method}`` by ``GET``
+    or ``POST``, or on the routes `dubbo.route` declares, and to its
+    server-streaming methods with server-sent events, on those routes
+    alone, as `dubbo.protocol.triple.rest.handler.RestHandler` describes.
 
     The Triple settings are the parameters after ``triple.``, as in
     ``triple.compressor``.
@@ -106,7 +106,7 @@ class TripleProtocol(Protocol):
 
     async def export(self, url: URL, definition: Service, invoker: Invoker) -> ServedExporter:
         url = _with_port(select_serialization(url, definition, server=True))
-        url, formats = provider_formats(url, definition)
+        url, formats, json_streams = provider_formats(url, definition)
         url = with_default_serialization(url, definition, server=True)
         serialization = _serialization(url, definition)
         service = ServedService(
@@ -120,7 +120,9 @@ class TripleProtocol(Protocol):
         server = await self._servers.serve(
             url,
             lambda: TripleServer(url),
-            lambda server: server.add(service, definition, serialization, formats=formats, url=url),
+            lambda server: server.add(
+                service, definition, serialization, formats=formats, json_streams=json_streams, url=url
+            ),
         )
         return ServedExporter(server=server, service=service, url=url.replace(port=server.address[1]))
 

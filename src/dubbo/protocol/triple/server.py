@@ -76,7 +76,9 @@ class TripleServer(Resource):
     they are otherwise.
 
     ``rest.enabled=true`` serves each unary method over plain HTTP too, any
-    version, with JSON, as `dubbo.protocol.triple.rest.handler.RestHandler`
+    version, with JSON, and each server-streaming method on the routes it
+    declares, with server-sent events, as
+    `dubbo.protocol.triple.rest.handler.RestHandler`
     describes; a request whose ``content-type`` is not ``application/grpc``
     is one. ``rest.enable-default-mapping=false`` then serves none on
     ``/{interface}/{method}``, only those with a route. ``rest.cors.*`` lets web pages of other origins
@@ -159,6 +161,7 @@ class TripleServer(Resource):
         *,
         rest: bool = True,
         formats: Mapping[str, set[str]] | None = None,
+        json_streams: frozenset[str] = frozenset(),
         url: URL | None = None,
     ) -> None:
         """Start routing the methods of ``definition`` to ``service``, also over plain HTTP unless ``rest`` is false.
@@ -169,7 +172,7 @@ class TripleServer(Resource):
                 the same group and version, or one of its HTTP routes with
                 the same method.
         """
-        routes = served_methods(service, definition, serialization, formats=formats, url=url)
+        routes = served_methods(service, definition, serialization, formats=formats, json_streams=json_streams, url=url)
         taken = routes.keys() & self.routes.keys()
         if taken:
             path, group, version = next(iter(taken))
@@ -196,7 +199,7 @@ class TripleServer(Resource):
                 if rest
                 and method.overloads is None
                 and (
-                    (method.formats is not None and any(is_http(name) for name in method.formats))
+                    (method.formats is not None and (method.json or any(is_http(name) for name in method.formats)))
                     or (self._rest_enabled and key[0] == f"/{service.path}/{method.method.name}".encode())
                 )
                 else ()
