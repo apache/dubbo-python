@@ -14,7 +14,8 @@ declares.
 - how to let web pages of another origin call, with CORS;
 - how to serve an OpenAPI document of the routes;
 - how a `.proto` file declares routes with `google.api.http`, and
-  deprecates a method.
+  deprecates a method;
+- how a streaming method answers plain HTTP, event by event.
 
 ## Run it
 
@@ -75,7 +76,20 @@ $ curl localhost:50052/v0/hello/Cy
 {"message":"Hello, Cy!"}
 ```
 
-The last route belongs to a deprecated method; Swagger UI, at
+A streaming method sends its replies one by one; `-N` has `curl` print each
+as it arrives:
+
+```console
+$ curl -N localhost:50052/v1/greetings/Di:stream
+data: {"message":"Hello #1, Di!"}
+
+data: {"message":"Hello #2, Di!"}
+
+data: {"message":"Hello #3, Di!"}
+
+```
+
+`/v0/hello` belongs to a deprecated method; Swagger UI, at
 <http://localhost:50052/dubbo/openapi/swagger-ui/>, shows it struck through.
 
 ## How it works
@@ -87,7 +101,7 @@ and `@dubbo.get`, `@dubbo.post`, `@dubbo.put`, `@dubbo.patch` and
 `@dubbo.delete` give a method its route. A method without one is served on
 `{prefix}/{method}`, or `/{interface}/{method}` in a contract without a
 class route, unless `RestConfig(enable_default_mapping=False)` turns that
-off. Only unary methods take routes.
+off.
 
 A parameter named in the path template takes that segment. Of the others, a
 scalar, such as `int`, `str`, `bool` or an enum, comes from the query, and
@@ -122,6 +136,39 @@ than through a registry, which would tell it.
 compact where no web client reads the Triple messages; plain HTTP still
 carries JSON. Both formats are written by msgspec, and are Triple's alone:
 the Dubbo protocol carries Hessian 2, which Java reads.
+
+### Streaming
+
+A server-streaming method takes a route as a unary one does, on a contract
+in Python too. It has one parameter besides the stream, here the `id` of the
+path:
+
+```python
+@dubbo.get("/{id}/changes")
+async def changes(self, id: int, stream: dubbo.SendStream[Todo]) -> None: ...
+```
+
+Its implementation sends on the stream, whoever calls. Over Triple each
+reply is a message of the stream; over plain HTTP the response is
+`text/event-stream`, [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html),
+with one `data` line of JSON for each. A caller that disconnects cancels
+the method.
+
+A failure before the first reply answers with its status, as for a unary
+method. After it the status is already sent, so an event named `error`
+tells it, and ends the response:
+
+```
+event: error
+data: {"status":503,"detail":"the model is overloaded"}
+```
+
+The `EventSource` of a browser connects again whenever a response ends, a
+complete one too, which calls the method again: close it once you have the
+last event, or read the response with `fetch`.
+
+Client and bidirectional streams have no route, as a plain HTTP response
+starts once the request has ended; call them over Triple or gRPC.
 
 ### CORS and OpenAPI
 
@@ -176,9 +223,15 @@ $ pip install "apache-dubbo[protoc]"
 $ python -m grpc_tools.protoc -I. -I"$(python -c 'import google.api.annotations_pb2 as m, pathlib; print(pathlib.Path(m.__file__).parents[2])')" --python_out=. --pyi_out=. --python-dubbo_out=. greeter.proto
 ```
 
-A path takes literal segments and variables of one segment, `{field}` or
-`{field.inner}`; a pattern such as `{name=shelves/*}` or a `:verb` suffix
-fails the generation. Streaming methods take no routes.
+A path takes the whole syntax of `google.api.http`, in a proto file and in
+`@dubbo.get` alike:
+
+| Path | `GET` | Takes |
+|---|---|---|
+| `/v1/greetings/{name}` | `/v1/greetings/Ann` | `name` is `Ann` |
+| `/v1/greetings/{name}:stream` | `/v1/greetings/Ann:stream` | `name` is `Ann`; the verb goes first, so this is not the greeting of `Ann:stream` |
+| `/v1/{name=shelves/*/books/*}` | `/v1/shelves/1/books/2` | `name` is `shelves/1/books/2` |
+| `/v1/files/{name=**}` | `/v1/files/a/b.txt` | `name` is `a/b.txt` |
 
 `option deprecated = true` on `Hello` marks the generated method with
 `typing_extensions.deprecated` (PEP 702), so that a type checker reports each call

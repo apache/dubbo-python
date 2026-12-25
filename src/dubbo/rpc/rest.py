@@ -18,6 +18,7 @@
 """How plain HTTP reaches the methods of a service: the routes they are served on."""
 
 import enum
+import functools
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, TypedDict, TypeVar, Unpack
@@ -26,11 +27,13 @@ import attrs
 
 __all__ = [
     "HttpRoute",
+    "PathTemplate",
+    "PathVariable",
     "SegmentKind",
     "delete",
     "get",
     "patch",
-    "path_segments",
+    "path_template",
     "post",
     "put",
     "route",
@@ -42,12 +45,15 @@ T = TypeVar("T")
 HTTP_ATTRIBUTE = "__dubbo_http__"
 
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
-# One segment of a path template: {name}, {name.path} for a field of a protobuf message, {name:path}, or text
-# without braces.
-_SEGMENT = re.compile(rf"\{{({_NAME}(?:\.{_NAME})*)(?::(path))?\}}|[^{{}}]+")
+# A "/" outside the braces of a variable, which separates the segments of a path template.
+_SEPARATOR = re.compile(r"/(?![^{}]*\})")
+# A variable of a path template: its name, a field path, then nothing, ":path", or "=" and the pattern it matches.
+_VARIABLE = re.compile(rf"\{{({_NAME}(?:\.{_NAME})*)(?:(:path)|=([^{{}}]*))?\}}")
 _FIELD = re.compile(_NAME)
 # A method name is an HTTP token, RFC 9110 section 9.
 _TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+# The method of a route that takes every HTTP method.
+ANY_METHOD = "*"
 
 
 class SegmentKind(enum.Enum):
@@ -55,48 +61,148 @@ class SegmentKind(enum.Enum):
 
     Attributes:
         LITERAL: The segment's own text.
-        VARIABLE: Any one segment, which the parameter of its name takes.
-        CATCH_ALL: The rest of the path, one segment or more, which the
-            parameter of its name takes.
+        ONE: Any one segment, as ``*`` and ``{name}`` do.
+        REST: The rest of the path, one segment or more, as ``{name:path}``
+            does.
+        ANY: The rest of the path, no segment or more, as ``**`` does.
     """
 
     LITERAL = "literal"
-    VARIABLE = "variable"
-    CATCH_ALL = "catch-all"
+    ONE = "*"
+    REST = "path"
+    ANY = "**"
 
 
-def path_segments(path: str) -> tuple[tuple[SegmentKind, str], ...]:
-    """Return the segments of a path template, each its kind and its text or the name of its variable.
+@attrs.define(frozen=True)
+class PathVariable:
+    """A variable of a path template, and the segments of a path it takes.
+
+    Attributes:
+        name: The name of the parameter that takes it, or the path of a
+            field of a protobuf message, such as ``book.id``.
+        start: The index of its first segment.
+        stop: The index after its last segment; ``None`` when it takes the
+            rest of the path.
+        pattern: Whether the template gives it a pattern, as in
+            ``{name=shelves/*}``; its value then keeps an encoded ``/`` as
+            ``%2F`` unless the pattern is one segment.
+    """
+
+    name: str
+    start: int
+    stop: int | None
+    pattern: bool
+
+
+@attrs.define(frozen=True)
+class PathTemplate:
+    """A path template as a route matches it: its segments, with the patterns of its variables among them.
+
+    Attributes:
+        segments: What each segment matches, with the text of a literal one.
+        variables: The variables, in order.
+        verb: The text after the ``:`` that ends the last segment, as
+            ``cancel`` in ``/tasks/{id}:cancel``; empty when there is none.
+    """
+
+    segments: tuple[tuple[SegmentKind, str], ...]
+    variables: tuple[PathVariable, ...]
+    verb: str
+    # The name and the segment of each variable, when each is of one segment.
+    _singles: tuple[tuple[str, int], ...] | None = attrs.field(init=False, eq=False, repr=False)
+
+    def __attrs_post_init__(self) -> None:
+        singles = None
+        if all(variable.stop == variable.start + 1 for variable in self.variables):
+            singles = tuple((variable.name, variable.start) for variable in self.variables)
+        object.__setattr__(self, "_singles", singles)
+
+    def capture(self, segments: Sequence[str]) -> dict[str, str]:
+        """Return the value of each variable by name, from the percent-decoded ``segments`` of a path the template matches."""
+        if self._singles is not None:
+            return {name: segments[index] for name, index in self._singles}
+        values = {}
+        for variable in self.variables:
+            start, stop = variable.start, variable.stop
+            if stop == start + 1:
+                values[variable.name] = segments[start]
+            elif variable.pattern:
+                # A "/" within a segment was sent encoded, and stays so among the segments of one value.
+                values[variable.name] = "/".join([part.replace("/", "%2F") for part in segments[start:stop]])
+            else:
+                values[variable.name] = "/".join(segments[start:stop])
+        return values
+
+
+@functools.cache
+def path_template(path: str) -> PathTemplate:
+    """Return the path template ``path`` as a route matches it; each template is read once.
 
     Raises:
         ValueError: ``path`` does not start with ``/``, ends with ``/`` or
-            has an empty segment, a segment mixes text and a variable, a
-            variable repeats, or ``{name:path}`` is not last.
+            has an empty segment; a segment is not text, ``*``, ``**`` or
+            one ``{variable}``; a variable repeats; ``**`` or
+            ``{name:path}`` is not last; or a ``:verb`` is empty or follows
+            no segment.
     """
     if not path.startswith("/"):
         raise ValueError(f"route path {path!r} must start with '/'")
     if path == "/":
-        return ()
+        return PathTemplate((), (), "")
     if path.endswith("/"):
         raise ValueError(f"route path {path!r} must not end with '/'")
 
+    # 1. A ":" after the variable of the last segment, or in its text, starts the verb.
+    parts = _SEPARATOR.split(path[1:])
+    verb = ""
+    _, colon, tail = parts[-1][parts[-1].rfind("}") + 1 :].rpartition(":")
+    if colon:
+        verb = tail
+        parts[-1] = parts[-1][: -len(verb) - 1]
+        if not verb or "{" in verb or not parts[-1]:
+            raise ValueError(f"route path {path!r} must end its last segment with ':' and a verb, or have no ':' there")
+
+    # 2. Each part is one segment, or a variable of the segments its pattern names.
     segments: list[tuple[SegmentKind, str]] = []
-    parts = path[1:].split("/")
-    for index, part in enumerate(parts):
-        # An empty part, from "//", matches nothing and is refused here.
-        match = _SEGMENT.fullmatch(part)
+    variables: list[PathVariable] = []
+    for part in parts:
+        match = _VARIABLE.fullmatch(part)
         if match is None:
-            raise ValueError(f"route path {path!r} has a segment that is not text or one {{variable}}: {part!r}")
-        name, catch_all = match.groups()
-        if name is None:
-            segments.append((SegmentKind.LITERAL, part))
+            if not part or "{" in part or "}" in part:
+                raise ValueError(
+                    f"route path {path!r} has a segment that is not text, '*', '**' or one {{variable}}: {part!r}"
+                )
+            segments.append(_segment(part))
             continue
-        if catch_all and index != len(parts) - 1:
-            raise ValueError(f"route path {path!r} may take {{{name}:path}} only as its last segment")
-        if any(kind is not SegmentKind.LITERAL and taken == name for kind, taken in segments):
+        name, rest, pattern = match.groups()
+        if any(variable.name == name for variable in variables):
             raise ValueError(f"route path {path!r} takes {{{name}}} more than once")
-        segments.append((SegmentKind.CATCH_ALL if catch_all else SegmentKind.VARIABLE, name))
-    return tuple(segments)
+        start = len(segments)
+        if rest:
+            segments.append((SegmentKind.REST, ""))
+        elif pattern is None:
+            segments.append((SegmentKind.ONE, ""))
+        else:
+            if "" in pattern.split("/"):
+                raise ValueError(f"route path {path!r} gives {{{name}}} a pattern with an empty segment")
+            segments.extend(_segment(text) for text in pattern.split("/"))
+        open_ended = segments[-1][0] in (SegmentKind.REST, SegmentKind.ANY)
+        variables.append(PathVariable(name, start, None if open_ended else len(segments), pattern is not None))
+
+    # 3. What takes the rest of the path is last.
+    for kind, _ in segments[:-1]:
+        if kind in (SegmentKind.REST, SegmentKind.ANY):
+            raise ValueError(f"route path {path!r} may take '**' or {{name:path}} only as its last segment")
+    return PathTemplate(tuple(segments), tuple(variables), verb)
+
+
+def _segment(text: str) -> tuple[SegmentKind, str]:
+    """Return what the segment ``text`` of a path template matches: one segment for ``*``, the rest for ``**``, else itself."""
+    if text == "*":
+        return SegmentKind.ONE, ""
+    if text == "**":
+        return SegmentKind.ANY, ""
+    return SegmentKind.LITERAL, text
 
 
 def _methods(value: Iterable[str]) -> frozenset[str]:
@@ -109,6 +215,8 @@ def _methods(value: Iterable[str]) -> frozenset[str]:
         raise ValueError("a route needs at least one HTTP method")
     if invalid := sorted(method for method in methods if not _TOKEN.fullmatch(method)):
         raise ValueError(f"{invalid} are not HTTP method names")
+    if ANY_METHOD in methods and len(methods) > 1:
+        raise ValueError("'*' takes every HTTP method, so a route names it alone")
     return methods
 
 
@@ -118,7 +226,7 @@ def _status_code(_: object, __: object, value: int) -> None:
 
 
 def _path(_: object, __: object, value: str) -> None:
-    path_segments(value)
+    path_template(value)
 
 
 def _body(_: object, __: object, value: str | None) -> None:
@@ -158,14 +266,21 @@ class HttpRoute:
     """The HTTP route of a method, and how documentation describes it.
 
     Attributes:
-        path: The path template: segments of text, ``{name}`` for one
-            segment that the parameter ``name`` takes, and as the last
-            segment, ``{name:path}`` for the rest of the path. For a method
-            whose one parameter is a protobuf message, ``{name}`` is a field
-            of the message and ``{name.inner}`` a field of a field.
-        methods: The HTTP methods, upper-case, such as ``GET``.
+        path: The path template, in the syntax of ``google.api.http``:
+            segments of text; ``*`` for any one segment; ``{name}`` for one
+            segment that the parameter ``name`` takes; ``{name=shelves/*}``
+            for the segments of its pattern, which ``name`` takes joined by
+            ``/``, one encoded within a segment staying ``%2F``; as the last
+            segment, ``**`` or ``{name=**}`` for the rest of the path, empty
+            or not, and ``{name:path}`` for a rest of one segment or more;
+            and after the last segment, ``:verb``, as in
+            ``/tasks/{id}:cancel``. For a method whose one parameter is a
+            protobuf message, ``{name}`` is a field of the message and
+            ``{name.inner}`` a field of a field.
+        methods: The HTTP methods, upper-case, such as ``GET``, or ``*``
+            alone for every method.
         status_code: The status of a response that returns the value, from
-            200 to 599.
+            200 to 599; a server-streaming method answers 200.
         body: For a method whose one parameter is a protobuf message, what
             of it the body holds, as in ``google.api.http``: ``*``, the
             default, for the whole message; a field name for that field,
@@ -173,8 +288,8 @@ class HttpRoute:
             ``None`` for no body, every field outside the path coming from
             the query. Any other method takes ``*`` alone.
         response_body: For a method that returns a protobuf message, the
-            field of it the response holds; ``None``, the default, for the
-            whole message.
+            field of it the response holds, or each event of a stream;
+            ``None``, the default, for the whole message.
         summary: A short summary of the operation; ``None`` takes the first
             line of the method's docstring.
         description: What the operation does; ``None`` takes the rest of the
@@ -213,7 +328,7 @@ class HttpRoute:
     @property
     def variables(self) -> tuple[str, ...]:
         """The names of the parameters the path template takes, in order."""
-        return tuple(name for kind, name in path_segments(self.path) if kind is not SegmentKind.LITERAL)
+        return tuple(variable.name for variable in path_template(self.path).variables)
 
 
 def route(
@@ -258,14 +373,36 @@ def route(
     message. The other arguments describe the operation in documentation,
     as `HttpRoute` tells.
 
+    A path template takes the syntax of ``google.api.http``, as `HttpRoute`
+    tells: ``/tasks/{id}:cancel`` routes ``POST /tasks/7:cancel`` with
+    ``id`` 7, the verb being what follows the last ``:`` of the last
+    segment, and ``{name=shelves/*}`` takes ``shelves/1`` whole. A route
+    with a verb is matched before one without, text before ``*`` and
+    ``{name}``, and those before what takes the rest of the path.
+
+    A server-streaming method takes routes too, and answers on them with
+    server-sent events, ``text/event-stream``: one event for each message
+    it sends, whose ``data`` is the JSON of the message, and when it fails
+    after the first, an event named ``error`` whose ``data`` is a JSON
+    object of the HTTP ``status`` and the ``detail`` a unary method would
+    answer with::
+
+        @dubbo.get("/users/{id}/events")
+        def watch(self, id: int) -> dubbo.ServerStream[Event]: ...
+
+    Attachments it sets before its first message are fields of the
+    response; later ones are not sent. A client-streaming or bidirectional
+    method takes no route.
+
     A method may take several routes, one decorator each, listed from the
     top. On a class, ``path`` prefixes the route of each method, and a
-    method without one is reached on ``{path}/{method}``. A route takes
-    unary methods alone, and a class takes one.
+    unary method without one is reached on ``{path}/{method}``. A class
+    takes one route.
 
     Raises:
-        ValueError: The path template is invalid, ``methods`` is empty or
-            names no HTTP method, ``status_code`` is not from 200 to 599,
+        ValueError: The path template is invalid, ``methods`` is empty,
+            names no HTTP method or names another beside ``*``,
+            ``status_code`` is not from 200 to 599,
             ``body`` or ``response_body`` names no field, or a response is
             for no status.
         TypeError: ``methods`` is a string, is missing on a method, or is
@@ -273,7 +410,7 @@ def route(
             class already has a route.
     """
     # The template is checked at decoration, so a wrong one fails where it is written.
-    path_segments(path)
+    path_template(path)
     # Whether any argument shapes or describes an operation, which a class route cannot take.
     documented = (
         body != "*"

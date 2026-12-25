@@ -24,7 +24,9 @@ from typing import Any
 
 from google.protobuf.descriptor import FieldDescriptor
 
+from dubbo.rpc.definition import RpcType
 from dubbo.rpc.params import ParamLocation
+from dubbo.rpc.rest import SegmentKind, path_template
 from dubbo.serialization.models.protobuf import is_well_known
 from dubbo.transport.http.headers import BODILESS_STATUSES
 from dubbo.utils.annotations import unannotated
@@ -35,13 +37,70 @@ from ..routes import ServedRoute
 from ..transcoding import TranscodedMessages
 from .schemas import Schemas
 
-__all__ = ["merge", "operation"]
+__all__ = ["PathParameter", "merge", "operation", "path_item"]
 
 _EMPTY = inspect.Parameter.empty
+# The name of the path parameters of the wildcards that no variable of a template takes.
+_WILDCARD = "wildcard"
+_EVENTS = "Server-sent events: the data of each is one message as JSON, and an event named error ends a failed stream."
 # The responses that, once an operation describes one, take the place of the automatic 422.
 _CLIENT_ERRORS = frozenset(("422", "4XX", "default"))
 
 Parameters = list[dict[str, Any]]
+# A path parameter of an OpenAPI path template: its name, and its description, or ``None`` when it is a whole variable
+# of the route's template, which the parameter of that name describes.
+PathParameter = tuple[str, str | None]
+
+
+def path_item(path: str) -> tuple[str, tuple[PathParameter, ...]]:
+    """Return the OpenAPI path template of the route path ``path``, and its path parameters in order.
+
+    A path parameter is one segment, so each wildcard of the route's
+    template is one: ``{name}``, ``{name:path}`` and ``{name=**}`` are
+    ``{name}``; the wildcards of a variable with a pattern stand between
+    its text, as in ``/shelves/{name}`` for ``{name=shelves/*}``, numbered
+    ``{name_1}``, ``{name_2}`` when it has several; and those outside
+    variables are ``{wildcard}``, numbered alike. A ``:verb`` stays as it is.
+    """
+    template = path_template(path)
+    kinds = [kind for kind, _ in template.segments]
+    # 1. The wildcards of each variable, and those of none, by the index of their segments.
+    owners: dict[int, str] = {}
+    whole: set[str] = set()
+    for variable in template.variables:
+        stop = len(kinds) if variable.stop is None else variable.stop
+        owners.update(dict.fromkeys(range(variable.start, stop), variable.name))
+        if stop == variable.start + 1 and kinds[variable.start] is not SegmentKind.LITERAL:
+            whole.add(variable.name)
+    wildcards: dict[str | None, list[int]] = {}
+    for index, kind in enumerate(kinds):
+        if kind is not SegmentKind.LITERAL:
+            wildcards.setdefault(owners.get(index), []).append(index)
+
+    # 2. A name for each, which no other parameter of the path has.
+    names: dict[int, str] = {}
+    described: dict[int, str | None] = {}
+    taken = {variable.name for variable in template.variables}
+    for owner, indexes in wildcards.items():
+        for number, index in enumerate(indexes, 1):
+            name = owner or _WILDCARD
+            if len(indexes) > 1:
+                name += f"_{number}"
+            while name != owner and name in taken:
+                name += "_"
+            taken.add(name)
+            names[index] = name
+            if owner in whole:
+                described[index] = None
+            elif kinds[index] is SegmentKind.ONE:
+                described[index] = "Any one segment." if owner is None else f"One segment of {owner}."
+            else:
+                described[index] = "The rest of the path." if owner is None else f"The rest of {owner}."
+
+    # 3. The template, text as it is and a parameter for each wildcard.
+    parts = [f"{{{names[index]}}}" if index in names else text for index, (_, text) in enumerate(template.segments)]
+    key = "/" + "/".join(parts) + (f":{template.verb}" if template.verb else "")
+    return key, tuple((names[index], described[index]) for index in sorted(names))
 
 
 def operation(
@@ -52,12 +111,16 @@ def operation(
     taken: set[str],
     validation_errors: list[dict[str, Any]],
     *,
+    path_parameters: tuple[PathParameter, ...],
     qualified: bool,
     consumes: tuple[str, ...],
     status_codes: tuple[str, ...],
 ) -> dict[str, Any]:
     """Return the operation object of ``rest`` with ``http_method``, its schemas asked of ``schemas``.
 
+    ``path_parameters`` are those of its path, as `path_item` gives them. A
+    server-streaming method answers ``text/event-stream``, whose schema is
+    that of the JSON of each message.
     ``taken`` holds the operation IDs of the document so far. An operation
     that takes input answers 422 for an invalid one, unless it describes a
     422, 4XX or default response of its own, as FastAPI does; that response
@@ -79,6 +142,7 @@ def operation(
     else:
         assert isinstance(messages, RestMessages)
         parameters, body = _request(messages, schemas)
+    parameters = _with_path(parameters, path_parameters)
     if parameters:
         result["parameters"] = parameters
     if body is not None:
@@ -88,7 +152,10 @@ def operation(
 
     status = route.status_code
     response: dict[str, Any] = {"description": _phrase(status)}
-    if status not in BODILESS_STATUSES and method.response is not None:
+    if method.rpc_type is RpcType.SERVER_STREAM:
+        schema = _response_schema(method.response, rest, schemas)
+        response = {"description": _EVENTS, "content": {"text/event-stream": {"schema": schema}}}
+    elif status not in BODILESS_STATUSES and method.response is not None:
         response["content"] = {"application/json": {"schema": _response_schema(method.response, rest, schemas)}}
     responses = {str(status): response}
     if not route.responses:
@@ -114,6 +181,22 @@ def merge(target: dict[str, Any], extra: Mapping[str, Any]) -> None:
             merge(target[key], value)
         else:
             target[key] = value
+
+
+def _with_path(parameters: Parameters, path_parameters: tuple[PathParameter, ...]) -> Parameters:
+    """Return ``parameters`` with those of the path as its OpenAPI template names them.
+
+    A whole variable keeps the parameter that describes it, in its place;
+    the others follow, each a string.
+    """
+    kept = {name for name, description in path_parameters if description is None}
+    result = [parameter for parameter in parameters if parameter["in"] != "path" or parameter["name"] in kept]
+    result += [
+        {"name": name, "in": "path", "required": True, "schema": {"type": "string"}, "description": description}
+        for name, description in path_parameters
+        if description is not None
+    ]
+    return result
 
 
 def _operation_id(base: str, http_method: str, taken: set[str]) -> str:

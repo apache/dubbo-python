@@ -157,9 +157,11 @@ class Method:
             send the responses on, for a server stream; or the stream for a
             client or bidirectional stream. ``None`` where the method is only
             called.
-        http_routes: The routes plain HTTP reaches a unary method on, as
-            `dubbo.route` declares them; empty for ``/{interface}/{name}``
-            with ``GET`` or ``POST``.
+        http_routes: The routes plain HTTP reaches a unary or
+            server-streaming method on, as `dubbo.route` declares them. A
+            unary method without one is reached on ``/{interface}/{name}``
+            with ``GET`` or ``POST``, and a server-streaming one over gRPC
+            alone.
         doc: The docstring of the contract method, which documentation of
             the method shows.
         deprecated: Whether the contract method is marked with
@@ -167,7 +169,8 @@ class Method:
 
     Raises:
         ValueError: A streaming method has other than one request parameter,
-            or has an HTTP route.
+            a client-streaming or bidirectional method has an HTTP route, or
+            a route of a server-streaming method has another status than 200.
     """
 
     name: str
@@ -185,8 +188,15 @@ class Method:
                 f"{self.rpc_type.value} method {self.name!r} must have exactly one request parameter, "
                 f"not {len(self.request)}"
             )
-        if self.http_routes and self.rpc_type is not RpcType.UNARY:
-            raise ValueError(f"{self.rpc_type.value} method {self.name!r} cannot have an HTTP route; it is unary alone")
+        if not self.http_routes or self.rpc_type is RpcType.UNARY:
+            return
+        if self.rpc_type is not RpcType.SERVER_STREAM:
+            raise ValueError(
+                f"{self.rpc_type.value} method {self.name!r} cannot have an HTTP route; "
+                "a route takes unary and server-streaming methods alone"
+            )
+        if any(route.status_code != 200 for route in self.http_routes):
+            raise ValueError(f"the routes of server_stream method {self.name!r} answer 200, which they cannot change")
 
 
 @attrs.define(frozen=True, kw_only=True)
@@ -495,8 +505,9 @@ def _build(contract: type) -> _Contract:
     methods: dict[str, Method] = {}
     sides: set[_Side] = set()
     for name, (method, side) in _methods(contract):
-        # Under a class prefix, every unary method has a route, the default one being {prefix}/{method}.
-        if prefix is not None and method.rpc_type is RpcType.UNARY:
+        # Under a class prefix, every unary method has a route, the default one being {prefix}/{method}, and a
+        # streaming method the routes it declares.
+        if prefix is not None and (method.rpc_type is RpcType.UNARY or method.http_routes):
             method = attrs.evolve(method, http_routes=_prefixed(prefix, method))
         methods[name] = method
         if side is not None:
@@ -600,9 +611,12 @@ def _method(cls: type, name: str, member: object) -> tuple[Method, _Side | None]
 
     # 2. Classify the method: a def returning a stream is called; a handler taking one serves; else it is unary.
     call_type = _stream_type(response, _CALL_TYPES)
-    streams = call_type is not None or any(_stream_type(p.annotation, _HANDLER_STREAM_TYPES) for p in parameters)
-    if streams and getattr(member, HTTP_ATTRIBUTE, None):
-        raise TypeError(f"{where} streams, so it cannot have an HTTP route; a route takes unary methods alone")
+    # What a method of any kind declares beside its types: its HTTP routes and its documentation.
+    declared: dict[str, Any] = {
+        "http_routes": getattr(member, HTTP_ATTRIBUTE, ()),
+        "doc": inspect.getdoc(member),
+        "deprecated": getattr(member, "__deprecated__", None) is not None,
+    }
     # A wrapper, such as typing_extensions.deprecated before Python 3.12, may hide that it is an async def.
     if not inspect.iscoroutinefunction(inspect.unwrap(member)):
         if call_type is None:
@@ -610,26 +624,36 @@ def _method(cls: type, name: str, member: object) -> tuple[Method, _Side | None]
                 f"{where} must be an async def, or a def returning dubbo.ServerStream, dubbo.ClientStream "
                 "or dubbo.BidiStream"
             )
-        return _called(where, declaration.name, call_type, parameters, get_args(response)), _Side.CALLER
+        called = _called(where, declaration.name, call_type, parameters, get_args(response))
+        return _declaring(where, called, declared), _Side.CALLER
 
     if call_type is not None:
         raise TypeError(f"{where} returns a stream, so it must be a def, not an async def")
 
     if any(_stream_type(parameter.annotation, _HANDLER_STREAM_TYPES) for parameter in parameters):
-        return _served(where, declaration.name, parameters, response), _Side.IMPLEMENTATION
+        return _declaring(where, _served(where, declaration.name, parameters, response), declared), _Side.IMPLEMENTATION
 
-    # 3. A unary method, with the HTTP routes it declares.
-    http_routes = getattr(member, HTTP_ATTRIBUTE, ())
+    # 3. A unary method.
     method = Method(
         name=declaration.name,
         rpc_type=RpcType.UNARY,
         request=tuple(Parameter(name=p.name, type=p.annotation, default=p.default) for p in parameters),
         response=response,
-        http_routes=http_routes,
-        doc=inspect.getdoc(member),
-        deprecated=getattr(member, "__deprecated__", None) is not None,
+        **declared,
     )
     return method, None
+
+
+def _declaring(where: str, method: Method, declared: Mapping[str, Any]) -> Method:
+    """Return the streaming ``method`` with the routes and documentation its contract method declares.
+
+    Raises:
+        TypeError: The method declares a route that its kind cannot have.
+    """
+    try:
+        return attrs.evolve(method, **declared)
+    except ValueError as error:
+        raise TypeError(f"{where}: {error}") from None
 
 
 def _stream_type(annotation: Any, types: Mapping[type, RpcType]) -> RpcType | None:

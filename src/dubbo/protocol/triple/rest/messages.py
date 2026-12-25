@@ -134,7 +134,7 @@ class _Members:
 
 @attrs.define(frozen=True, kw_only=True)
 class RestMessages:
-    """How the values of one unary method travel as plain HTTP messages on one route, made once for each route.
+    """How the values of one unary or server-streaming method travel as plain HTTP messages on one route, made once for each route.
 
     A parameter comes from where `dubbo.Path`, `dubbo.Query`,
     `dubbo.Header`, `dubbo.Cookie`, `dubbo.Body` or `dubbo.Form` in its
@@ -161,7 +161,8 @@ class RestMessages:
     Attributes:
         parameters: Where each parameter comes from, in order.
         body: What the body holds.
-        dump_response: Writes the returned value as the JSON of the response.
+        dump_response: Writes the returned value, or each message of a
+            server-streaming method, as the JSON of the response.
         takes_query: Whether a parameter comes from the query.
         takes_headers: Whether a parameter comes from a header field.
         takes_cookies: Whether a parameter comes from a cookie.
@@ -180,7 +181,7 @@ class RestMessages:
 
     @classmethod
     def of(cls, method: Method, json: JsonSerialization, variables: Collection[str] = ()) -> "RestMessages":
-        """Return how plain HTTP carries the unary ``method``, whose route's path template names ``variables``.
+        """Return how plain HTTP carries the unary or server-streaming ``method``, whose route's path template names ``variables``.
 
         Raises:
             TypeError: A type cannot be carried as JSON, a protobuf message

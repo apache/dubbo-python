@@ -28,8 +28,9 @@ traffic management of Dubbo built in.
   and interface-level service discovery.
 - **Compatible with gRPC**: Triple runs over HTTP/2 and HTTP/3, so gRPC
   clients and servers, `grpcurl`, health checks and reflection work with it.
-- **Plain HTTP as well**: Triple can also serve unary methods as JSON to any
-  HTTP client, on routes the contract declares, with an OpenAPI document.
+- **Plain HTTP as well**: Triple can also serve unary methods as JSON, and
+  server-streaming methods as server-sent events, to any HTTP client, on
+  routes the contract declares, with an OpenAPI document.
 - **Pythonic**: a service is a `typing.Protocol` with type hints; calls are
   `async`; an application runs inside `async with`, in any asyncio program,
   with uvloop optional.
@@ -49,7 +50,7 @@ From the API down to the transport:
 | Service discovery | ZooKeeper and Nacos registries; application-level and interface-level discovery; local and remote metadata |
 | Traffic management | Load balancing: random, round robin, least active, consistent hash. Cluster fault tolerance: failover, failfast, failsafe, failback, forking, broadcast, available, zone-aware and mergeable. Routing: condition and tag rules, dynamic configuration rules. Filters |
 | Protocols | Triple over HTTP/2 and HTTP/3, compatible with gRPC, with health checks and reflection; Dubbo. TLS and mutual TLS; gzip, deflate and bzip2 compression |
-| Plain HTTP | Unary methods as JSON over HTTP/1.1, HTTP/2 and HTTP/3, off by default: routes with path, query, header, cookie, body and form parameters; an OpenAPI document; CORS |
+| Plain HTTP | Unary methods as JSON and server-streaming methods as server-sent events, over HTTP/1.1, HTTP/2 and HTTP/3, off by default: routes in the path syntax of `google.api.http`, with path, query, header, cookie, body and form parameters; an OpenAPI document; CORS |
 | Serialization | Protobuf, Hessian 2, JSON and MessagePack; pydantic models in contracts |
 | Runtime | asyncio, uvloop optional; Python 3.11 to 3.14 on Linux, macOS and Windows |
 
@@ -77,11 +78,6 @@ optional parts, such as `pip install "apache-dubbo[zookeeper]"`:
 | `uvloop` | [uvloop](https://github.com/MagicStack/uvloop), which an application runs on with `uvloop.run(main())`; not on Windows |
 | `protoc` | `grpcio-tools`, to generate contracts from `.proto` files |
 | `http3` | [ngquic](https://pypi.org/project/ngquic/), to serve and call Triple over HTTP/3 |
-
-If you previously selected the official Nacos client with `client=sdk`,
-install `apache-dubbo[nacos-sdk]` and use `client=nacos-sdk` on each Nacos
-address. To use the new default, install `apache-dubbo[nacos]` and omit
-the `client` parameter.
 
 ## Quick start
 

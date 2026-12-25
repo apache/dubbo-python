@@ -607,3 +607,104 @@ def test_document_caching_can_be_disabled_and_named_paths_must_be_unique():
 def test_openapi_rejects_unsupported_document_defaults(query):
     with pytest.raises(ValueError, match="OpenAPI"):
         _openapi("rest.openapi.enabled=true&rest.openapi." + query)
+
+
+@dubbo.service("test.Templates")
+class _Templates:
+    @dubbo.post("/tasks/{id}:cancel")
+    async def cancel(self, id: int) -> None: ...
+
+    @dubbo.get("/v1/{name=projects/*/topics/*}", body=None)
+    async def topic(self, request: ServiceInfoV2) -> ServiceInfoV2:
+        return request
+
+    @dubbo.get("/v1/{name=shelves/*}/books", body=None)
+    async def books(self, request: ServiceInfoV2) -> ServiceInfoV2:
+        return request
+
+    @dubbo.get("/v2/*/files/{name=**}", body=None)
+    async def file(self, request: ServiceInfoV2) -> ServiceInfoV2:
+        return request
+
+    @dubbo.route("/pages/{name}", methods=["*"])
+    async def page(self, name: str) -> str:
+        return name
+
+    @dubbo.route("/purged", methods=["PURGE", "GET"])
+    async def purge(self) -> None: ...
+
+    @dubbo.get("/events/{name}", body=None)
+    async def watch(self, request: ServiceInfoV2, stream: dubbo.SendStream[ServiceInfoV2]) -> None: ...
+
+
+def test_each_wildcard_of_a_path_template_is_a_path_parameter_of_its_path() -> None:
+    paths = _document_of(_Templates())["paths"]
+
+    def path_parameters(path: str) -> list[tuple[str, dict[str, Any]]]:
+        (operation,) = paths[path].values()
+        return [(each["name"], each["schema"]) for each in operation["parameters"] if each["in"] == "path"]
+
+    assert path_parameters("/tasks/{id}:cancel") == [("id", {"type": "integer"})]
+    assert path_parameters("/v1/projects/{name_1}/topics/{name_2}") == [
+        ("name_1", {"type": "string"}),
+        ("name_2", {"type": "string"}),
+    ]
+    assert path_parameters("/v1/shelves/{name}/books") == [("name", {"type": "string"})]
+    assert path_parameters("/v2/{wildcard}/files/{name}") == [
+        ("name", {"type": "string"}),
+        ("wildcard", {"type": "string"}),
+    ]
+    # A field the path takes, whole or in parts, is no query parameter.
+    assert all(
+        each["name"] != "name" or each["in"] == "path"
+        for path in paths
+        for operation in paths[path].values()
+        for each in operation.get("parameters", ())
+    )
+
+
+def test_a_route_of_every_method_is_listed_with_those_google_api_http_names() -> None:
+    paths = _document_of(_Templates())["paths"]
+
+    assert sorted(paths["/pages/{name}"]) == ["delete", "get", "patch", "post", "put"]
+    assert len({operation["operationId"] for operation in paths["/pages/{name}"].values()}) == 5
+
+
+@dubbo.service("test.Shared")
+class _Shared:
+    @dubbo.route("/items/{id}", methods=["*"])
+    async def any_item(self, id: str) -> str:
+        return id
+
+    @dubbo.get("/items/{id}")
+    async def get_item(self, id: int) -> str:
+        return str(id)
+
+
+def test_an_operation_describes_the_route_that_names_its_method_before_one_of_every_method() -> None:
+    operations = _document_of(_Shared())["paths"]["/items/{id}"]
+
+    assert operations["get"]["operationId"] == "test.Shared.get_item"
+    assert operations["post"]["operationId"].startswith("test.Shared.any_item")
+
+
+def test_a_method_openapi_has_no_operation_for_is_left_out() -> None:
+    assert list(_document_of(_Templates())["paths"]["/purged"]) == ["get"]
+
+
+def test_a_server_streaming_method_answers_an_event_stream_of_its_messages() -> None:
+    document = _document_of(_Templates())
+    response = document["paths"]["/events/{name}"]["get"]["responses"]["200"]
+
+    assert list(response["content"]) == ["text/event-stream"]
+    assert "properties" in _resolve(document, response["content"]["text/event-stream"]["schema"])
+
+
+def test_the_path_parameters_of_an_operation_are_the_expressions_of_its_path() -> None:
+    paths = _document_of(_Templates())["paths"]
+
+    for path, item in paths.items():
+        expressions = sorted(part.partition("}")[0] for part in path.split("{")[1:])
+        for operation in item.values():
+            declared = sorted(each["name"] for each in operation.get("parameters", ()) if each["in"] == "path")
+            assert declared == expressions, path
