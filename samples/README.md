@@ -46,7 +46,7 @@ Using the framework on its own, in order:
 | [15_extensions](basics/15_extensions) | An extension of your own, installed as a plugin |
 | [16_tls](basics/16_tls) | Mutual TLS and compression |
 | [17_generic](basics/17_generic) | Calls without the contract of the service |
-| [18_rest](basics/18_rest) | Plain HTTP with JSON beside Triple: routes from Python or a `.proto` file, CORS and OpenAPI |
+| [18_rest](basics/18_rest) | Plain HTTP with JSON beside Triple: routes from Python or a `.proto` file, streaming as events, CORS and OpenAPI |
 | [19_http3](basics/19_http3) | Triple over HTTP/3: how calls find it, and fall back to HTTP/2 when it is idle or blocked |
 
 ## Working with other languages
@@ -63,3 +63,4 @@ Using the framework on its own, in order:
 |---|---|
 | [integrations/fastapi](integrations/fastapi) | A small shop: a FastAPI gateway, services that call each other through a registry, a trace id along the chain, and the statuses of failed calls as HTTP statuses |
 | [integrations/pydantic_ai](integrations/pydantic_ai) | An AI agent that plans restocking with the services of a company as its tools, and drafts orders once a person agrees |
+| [integrations/a2a](integrations/a2a) | An agent that others call over A2A, by gRPC or HTTP, served by Dubbo from the proto file of the protocol |

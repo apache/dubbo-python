@@ -24,6 +24,11 @@ class Greeter(typing.Protocol):
     @dubbo.post('/v1/greetings')
     async def say_hello(self, request: greeter_pb2.HelloRequest) -> greeter_pb2.HelloReply: ...
 
+    @dubbo.method("StreamHello")
+    @dubbo.get('/v1/greetings/{name}:stream', body=None)
+    def stream_hello(self, request: greeter_pb2.HelloRequest) -> dubbo.ServerStream[greeter_pb2.HelloReply]:
+        """Greets three times, one reply after another."""
+
     @dubbo.method("Hello")
     @dubbo.get('/v0/hello/{name}', body=None)
     @deprecated("org.apache.dubbo.samples.rest.Greeter.Hello is deprecated")
@@ -42,6 +47,12 @@ class GreeterServicer(abc.ABC):
     @dubbo.post('/v1/greetings')
     @abc.abstractmethod
     async def say_hello(self, request: greeter_pb2.HelloRequest) -> greeter_pb2.HelloReply: ...
+
+    @dubbo.method("StreamHello")
+    @dubbo.get('/v1/greetings/{name}:stream', body=None)
+    @abc.abstractmethod
+    async def stream_hello(self, request: greeter_pb2.HelloRequest, stream: dubbo.SendStream[greeter_pb2.HelloReply]) -> None:
+        """Greets three times, one reply after another."""
 
     @dubbo.method("Hello")
     @dubbo.get('/v0/hello/{name}', body=None)

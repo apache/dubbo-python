@@ -21,6 +21,7 @@
 
 import asyncio
 
+import dubbo
 from dubbo import Dubbo
 from dubbo.config import ApplicationConfig, OpenAPIConfig, ProtocolConfig, RestConfig, TripleConfig
 
@@ -31,6 +32,13 @@ from greeter_pb2 import HelloReply, HelloRequest
 class GreeterImpl(GreeterServicer):
     async def say_hello(self, request: HelloRequest) -> HelloReply:
         return HelloReply(message=f"{request.greeting or 'Hello'}, {request.name}!")
+
+    # Each reply is sent as it is ready: a message of the stream over Triple,
+    # an event over plain HTTP. A caller that leaves cancels the method.
+    async def stream_hello(self, request: HelloRequest, stream: dubbo.SendStream[HelloReply]) -> None:
+        for count in range(1, 4):
+            await stream.send(HelloReply(message=f"{request.greeting or 'Hello'} #{count}, {request.name}!"))
+            await asyncio.sleep(0.5)
 
     # Deprecated in the proto file: still served, and marked so in the
     # generated contract and the OpenAPI document.

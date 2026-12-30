@@ -23,6 +23,7 @@ import pytest
 import dubbo
 from dubbo import HttpRoute, get_definition
 from dubbo.rpc.params import param_of
+from dubbo.rpc.rest import PathVariable, SegmentKind, path_template
 
 
 @dubbo.service("test.Users")
@@ -86,24 +87,59 @@ def test_an_implementation_keeps_the_routes_of_its_contract() -> None:
     assert served.method("get_user").http_routes == get_definition(Users).method("get_user").http_routes
 
 
-def test_a_streaming_method_cannot_have_a_route() -> None:
+def test_a_server_streaming_method_takes_routes_as_called_and_as_served() -> None:
     @dubbo.service("test.Streams")
+    @dubbo.route("/streams")
     class Streams(typing.Protocol):
-        @dubbo.get("/watch")
-        def watch(self, query: str) -> dubbo.ServerStream[str]: ...
+        @dubbo.get("/watch/{query}")
+        def watch(self, query: str) -> dubbo.ServerStream[str]:
+            """Watch."""
 
-    with pytest.raises(TypeError, match="cannot have an HTTP route"):
-        get_definition(Streams)
+        def tail(self, query: str) -> dubbo.ServerStream[str]: ...
+
+    @dubbo.service("test.Streams")
+    @dubbo.route("/streams")
+    class StreamsServicer:
+        @dubbo.get("/watch/{query}")
+        async def watch(self, query: str, stream: dubbo.SendStream[str]) -> None:
+            """Watch."""
+
+        async def tail(self, query: str, stream: dubbo.SendStream[str]) -> None: ...
+
+    for contract in (Streams, StreamsServicer):
+        definition = get_definition(contract)
+        watch = definition.method("watch")
+        assert watch.http_routes == (HttpRoute(path="/streams/watch/{query}", methods=["GET"]),)
+        assert watch.doc == "Watch."
+        # A streaming method without a route of its own takes none from the prefix of its contract.
+        assert definition.method("tail").http_routes == ()
 
 
-def test_a_streaming_method_made_by_hand_cannot_have_a_route() -> None:
-    with pytest.raises(ValueError, match="server_stream method 'watch' cannot have an HTTP route"):
+def test_a_client_streaming_or_bidirectional_method_cannot_have_a_route() -> None:
+    @dubbo.service("test.Uploads")
+    class Uploads(typing.Protocol):
+        @dubbo.post("/upload")
+        def upload(self) -> dubbo.ClientStream[str, int]: ...
+
+    @dubbo.service("test.Chats")
+    class ChatsServicer:
+        @dubbo.post("/chat")
+        async def chat(self, stream: dubbo.Stream[str, str]) -> None: ...
+
+    with pytest.raises(TypeError, match="upload: client_stream method 'upload' cannot have an HTTP route"):
+        get_definition(Uploads)
+    with pytest.raises(TypeError, match="bidi_stream method 'chat' cannot have an HTTP route"):
+        get_definition(ChatsServicer)
+
+
+def test_a_route_of_a_server_streaming_method_cannot_change_its_status() -> None:
+    with pytest.raises(ValueError, match="server_stream method 'watch' answer 200"):
         dubbo.Method(
             name="watch",
             rpc_type=dubbo.RpcType.SERVER_STREAM,
             request=(dubbo.Parameter(name="query", type=str),),
             response=str,
-            http_routes=(HttpRoute(path="/watch", methods=("GET",)),),
+            http_routes=(HttpRoute(path="/watch", methods=("GET",), status_code=202),),
         )
 
 
@@ -112,10 +148,20 @@ def test_a_streaming_method_made_by_hand_cannot_have_a_route() -> None:
     [
         ("users", "must start with '/'"),
         ("/users/", "must not end with '/'"),
-        ("/users/id{id}", "not text or one"),
+        ("/users/id{id}", "not text, '\\*', '\\*\\*' or one"),
         ("/{rest:path}/more", "only as its last segment"),
         ("/{id}/{id}", "more than once"),
-        ("/a//b", "not text or one"),
+        ("/a//b", "not text, '\\*', '\\*\\*' or one"),
+        ("/a/**/b", "only as its last segment"),
+        ("/a/{x=**}/b", "only as its last segment"),
+        ("/a/{x=b//c}", "a pattern with an empty segment"),
+        ("/a/{x=}", "a pattern with an empty segment"),
+        ("/a/{x={y}}", "not text"),
+        ("/a/{x-y}", "not text"),
+        ("/a/{x}{y}", "not text"),
+        ("/a:", "':' and a verb"),
+        ("/:run", "':' and a verb"),
+        ("/a/{x}:b{", "':' and a verb"),
     ],
 )
 def test_an_invalid_path_template_is_refused(path, error) -> None:
@@ -134,6 +180,8 @@ def test_a_route_needs_methods_on_a_method_and_none_on_a_class() -> None:
         dubbo.route("/a", methods="GET")
     with pytest.raises(ValueError, match="not HTTP method names"):
         dubbo.route("/a", methods=["GET POST"])
+    with pytest.raises(ValueError, match="names it alone"):
+        dubbo.route("/a", methods=["*", "GET"])
 
 
 @pytest.mark.parametrize(
@@ -202,6 +250,35 @@ def test_body_and_response_body_name_a_field(body, response_body) -> None:
 
 def test_a_path_variable_may_name_a_nested_field() -> None:
     assert HttpRoute(path="/books/{book.id}/{name:path}", methods=["GET"]).variables == ("book.id", "name")
+
+
+_LITERAL, _ONE, _REST, _ANY = SegmentKind.LITERAL, SegmentKind.ONE, SegmentKind.REST, SegmentKind.ANY
+
+
+@pytest.mark.parametrize(
+    ("path", "segments", "variables", "verb"),
+    [
+        ("/", (), (), ""),
+        ("/message:send", ((_LITERAL, "message"),), (), "send"),
+        ("/tasks/{id}:cancel", ((_LITERAL, "tasks"), (_ONE, "")), (PathVariable("id", 1, 2, False),), "cancel"),
+        ("/tasks/{id=*}", ((_LITERAL, "tasks"), (_ONE, "")), (PathVariable("id", 1, 2, True),), ""),
+        (
+            "/v1/{name=projects/*/topics/*}:publish",
+            ((_LITERAL, "v1"), (_LITERAL, "projects"), (_ONE, ""), (_LITERAL, "topics"), (_ONE, "")),
+            (PathVariable("name", 1, 5, True),),
+            "publish",
+        ),
+        ("/v1/*/{name=files/**}", ((_LITERAL, "v1"), (_ONE, ""), (_LITERAL, "files"), (_ANY, "")),
+         (PathVariable("name", 2, None, True),), ""),
+        ("/v1/**", ((_LITERAL, "v1"), (_ANY, "")), (), ""),
+        ("/files/{name:path}", ((_LITERAL, "files"), (_REST, "")), (PathVariable("name", 1, None, False),), ""),
+        ("/a:b/c:d:e", ((_LITERAL, "a:b"), (_LITERAL, "c:d")), (), "e"),
+    ],
+)  # fmt: skip
+def test_a_path_template_reads_the_syntax_of_google_api_http(path, segments, variables, verb) -> None:
+    template = path_template(path)
+
+    assert (template.segments, template.variables, template.verb) == (segments, variables, verb)
 
 
 def test_a_param_is_found_in_the_metadata_of_its_annotation() -> None:

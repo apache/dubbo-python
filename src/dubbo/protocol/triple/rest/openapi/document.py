@@ -54,6 +54,7 @@ from dubbo.constants import (
     OPENAPIS_KEY,
     REST_KEY,
 )
+from dubbo.rpc.rest import ANY_METHOD
 from dubbo.serialization.models import Models
 from dubbo.transport.http.headers import HttpHeader
 from dubbo.url import URL
@@ -64,7 +65,7 @@ from ...routes import ServedMethod
 from ...streams import Headers
 from ..routes import RoutedMethod, ServedRoute
 from . import docs
-from .operation import merge, operation
+from .operation import merge, operation, path_item
 from .schemas import REF, Schemas
 
 __all__ = ["OpenAPI"]
@@ -79,8 +80,10 @@ _DOCUMENT_GROUP = "default"
 # The names the schemas of a 422 take, unless a model of the document took them.
 _VALIDATION_ERROR = "ValidationError"
 _HTTP_VALIDATION_ERROR = "HTTPValidationError"
-# {name:path} takes the rest of the path, which an OpenAPI path template writes as {name}.
-_CATCH_ALL = re.compile(r"\{([^{}:]+):path\}")
+# The HTTP methods whose operations an OpenAPI 3.1 path item describes.
+_OPERATIONS = frozenset(("GET", "PUT", "POST", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE"))
+# The methods that describe a route of every method: those ``google.api.http`` names.
+_EVERY_METHOD = ("DELETE", "GET", "PATCH", "POST", "PUT")
 _JSON = (HttpHeader.CONTENT_TYPE, b"application/json")
 _HTML = (HttpHeader.CONTENT_TYPE, b"text/html; charset=utf-8")
 
@@ -97,7 +100,12 @@ class OpenAPI:
 
     The document lists each route, and each method without one on
     ``/{interface}/{method}`` with ``POST``, but none that plain HTTP cannot
-    carry or that a route leaves out of the schema. An operation takes its
+    carry or that a route leaves out of the schema. A path is written as
+    `dubbo.protocol.triple.rest.openapi.operation.path_item` tells; a route
+    of every HTTP method is listed with ``DELETE``, ``GET``, ``PATCH``,
+    ``POST`` and ``PUT``, and a method that OpenAPI 3.1 has no operation
+    for is left out. A server-streaming method answers
+    ``text/event-stream``. An operation takes its
     summary and description from the route, else from the docstring of the
     contract method; its tags from the route, else the interface; and is
     deprecated when the route or the method is. Python types have the JSON
@@ -297,11 +305,18 @@ class OpenAPI:
         taken: set[str] = set()
         validation_errors: list[dict[str, Any]] = []
         extras: list[tuple[dict[str, Any], Mapping[str, Any]]] = []
-        for served, rest in self._served:
+        # A route of every method gives way to those that name one, as it does for requests.
+        for served, rest in sorted(self._served, key=lambda each: ANY_METHOD in each[1].route.methods):
             route = rest.route
             # The default mapping takes GET too, which documentation leaves to POST, where a body fits.
-            methods = self.default_http_methods if rest.default else sorted(route.methods)
-            item = paths.setdefault(_CATCH_ALL.sub(r"{\1}", route.path), {})
+            if rest.default:
+                methods = self.default_http_methods
+            else:
+                methods = _EVERY_METHOD if ANY_METHOD in route.methods else sorted(route.methods & _OPERATIONS)
+            if not methods:
+                continue
+            key, path_parameters = path_item(route.path)
+            item = paths.setdefault(key, {})
             for http_method in methods:
                 # Another service of the same path, of another group or version, is described once.
                 if http_method.lower() not in item:
@@ -312,6 +327,7 @@ class OpenAPI:
                         schemas,
                         taken,
                         validation_errors,
+                        path_parameters=path_parameters,
                         qualified=self.name_strategy == "qualified",
                         consumes=self.consumes,
                         status_codes=self.status_codes,

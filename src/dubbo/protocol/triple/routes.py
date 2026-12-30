@@ -25,7 +25,7 @@ import attrs
 from multidict import MultiDict
 
 from dubbo.protocol.generic import builtin_methods
-from dubbo.protocol.media import PROTO, WRAPPERS
+from dubbo.protocol.media import HTTP_JSON, PROTO, WRAPPERS
 from dubbo.protocol.served import ServedService
 from dubbo.rpc.context import serving
 from dubbo.rpc.definition import Method, Service, method_key
@@ -62,6 +62,7 @@ class ServedMethod:
         subtype: Content-subtype of the messages, compared with each request's.
         invoke: Serves the calls of the method.
         formats: Enabled media and their local codecs. None keeps legacy dispatch.
+        json: Whether the HTTP routes the method declares take JSON.
         media: The format selected for a single request.
         legacy: The original Wrapper codec for peers spelling Hessian as hessian2.
     """
@@ -72,6 +73,7 @@ class ServedMethod:
     subtype: bytes
     invoke: Invoke
     formats: Mapping[str, GrpcMessages] | None = None
+    json: bool = True
     media: str | None = None
     legacy: GrpcMessages | None = None
     overloads: Mapping[tuple[str, ...], "ServedMethod"] | None = None
@@ -83,6 +85,7 @@ def served_methods(
     serialization: Serialization,
     *,
     formats: Mapping[str, set[str]] | None = None,
+    json_streams: frozenset[str] = frozenset(),
     url: URL | None = None,
 ) -> dict[MethodKey, ServedMethod]:
     """Return how to serve the methods of ``definition``, by ``service`` in ``serialization``.
@@ -92,7 +95,8 @@ def served_methods(
 
     A method whose content types in ``formats`` all carry their own
     codecs, such as JSON, is served in those alone, whatever
-    ``serialization`` can carry.
+    ``serialization`` can carry. ``json_streams`` names the streaming
+    methods whose HTTP routes take JSON beside ``formats``.
 
     Raises:
         TypeError: ``serialization`` cannot carry a method.
@@ -136,6 +140,7 @@ def served_methods(
             messages = selected[min(selected)]
         route = ServedMethod(
             formats=selected,
+            json=selected is None or HTTP_JSON in selected or method.name in json_streams,
             legacy=messages if selected and isinstance(messages.request, WrappedCodec) else None,
             service=service,
             method=method,

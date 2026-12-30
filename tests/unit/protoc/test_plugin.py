@@ -247,7 +247,6 @@ def test_a_google_api_http_rule_becomes_the_routes_of_its_method():
                 },
             ),
             ("Plain", {}, {}),
-            ("Watch", {"server_streaming": True}, {"get": "/v1/watch"}),
         )
     )
 
@@ -256,22 +255,58 @@ def test_a_google_api_http_rule_becomes_the_routes_of_its_method():
     assert definition.method("Get").http_routes == (
         HttpRoute(path="/v1/{value}", methods=["GET"], body=None),
         HttpRoute(path="/v1/values", methods=["POST"], response_body="value"),
-        HttpRoute(path="/v1/{value}/check", methods=["HEAD"], body=None),
+        HttpRoute(path="/v1/{value=*}/check", methods=["HEAD"], body=None),
         HttpRoute(path="/v1/{value}/x", methods=["PATCH"], body="value"),
     )
     assert definition.method("Plain").http_routes == ()
-    assert definition.method("Watch").http_routes == ()
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/message:send", "/tasks/{value=*}:cancel", "/v1/{value=projects/*/topics/*}", "/v1/*/files/**", "/v1/{value=**}"],
+)
+def test_a_path_template_of_any_google_api_http_syntax_becomes_a_route_as_it_is_written(path):
+    namespace = _exec(_annotated(("Get", {}, {"post": path, "body": "*"})))
+
+    assert get_definition(namespace["Greeter"]).method("Get").http_routes == (HttpRoute(path=path, methods=["POST"]),)
+
+
+def test_a_custom_pattern_of_any_kind_becomes_a_route_of_every_http_method():
+    namespace = _exec(_annotated(("Get", {}, {"custom": {"kind": "*", "path": "/v1/pages/{value}"}})))
+
+    assert get_definition(namespace["Greeter"]).method("Get").http_routes == (
+        HttpRoute(path="/v1/pages/{value}", methods=["*"], body=None),
+    )
+
+
+def test_the_rule_of_a_server_streaming_method_alone_among_the_streaming_ones_becomes_its_routes():
+    rule = {"get": "/v1/{value}:watch"}
+    namespace = _exec(
+        _annotated(
+            ("Watch", {"server_streaming": True}, rule),
+            ("Upload", {"client_streaming": True}, rule),
+            ("Chat", {"client_streaming": True, "server_streaming": True}, rule),
+        )
+    )
+
+    for contract in ("Greeter", "GreeterServicer"):
+        definition = get_definition(namespace[contract])
+        assert definition.method("Watch").http_routes == (
+            HttpRoute(path="/v1/{value}:watch", methods=["GET"], body=None),
+        )
+        assert definition.method("Upload").http_routes == ()
+        assert definition.method("Chat").http_routes == ()
 
 
 @pytest.mark.parametrize(
     ("rule", "error"),
     [
-        ({"get": "/v1/{name=shelves/*}"}, "a route takes one segment alone"),
-        ({"get": "/v1/{name=**}"}, "a route takes one segment alone"),
-        ({"get": "/v1/*/x"}, "a wildcard outside a variable"),
-        ({"post": "/v1/{name}:cancel"}, "ends with a :verb"),
-        ({"get": "/v1/{a-b}"}, "is no field path"),
+        ({"get": "/v1/{name=**}/x"}, "only as its last segment"),
+        ({"get": "/v1/{a-b}"}, "not text, '*', '**' or one {variable}"),
+        ({"get": "/v1/{name}:"}, "':' and a verb"),
         ({"get": "v1"}, "must start with '/'"),
+        ({"custom": {"kind": "no method", "path": "/v1"}}, "are not HTTP method names"),
+        ({"get": "/v1", "body": "a.b"}, "body must be"),
         ({"get": "/v1", "additional_bindings": [{"get": "/a", "additional_bindings": [{"get": "/b"}]}]}, "of its own"),
         ({"body": "*"}, "names no HTTP method and path"),
     ],

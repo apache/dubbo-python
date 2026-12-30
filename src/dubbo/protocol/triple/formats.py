@@ -72,12 +72,17 @@ def _compatible(name: str, method: Method, overloaded: bool) -> bool:
     return name == PROTO
 
 
-def provider_formats(url: URL, service: Service) -> tuple[URL, dict[str, set[str]]]:
-    """Return publishable capability keys and the effective media set of each method."""
+def provider_formats(url: URL, service: Service) -> tuple[URL, dict[str, set[str]], frozenset[str]]:
+    """Return publishable capability keys, the effective media set of each method, and the streams that take JSON.
+
+    The last are the server-streaming methods whose content types name
+    JSON. They take it on the HTTP routes they declare alone, so it is in
+    neither their media set nor the capabilities.
+    """
     defaults = url.get_parameter(TRI_CONTENT_TYPES_KEY, _types, None)
     options = url.get_method_parameters(TRI_CONTENT_TYPES_KEY, _types)
     if defaults is None and not options:
-        return url, {}
+        return url, {}, frozenset()
     prefix = f"{TRIPLE_KEY}.{REST_KEY}."
     http = url.get_parameter(prefix + REST_ENABLED_KEY, boolean, True) and url.get_parameter(
         prefix + REST_DEFAULT_MAPPING_KEY, boolean, True
@@ -86,6 +91,7 @@ def provider_formats(url: URL, service: Service) -> tuple[URL, dict[str, set[str
         value.lower() for value in url.get_parameter(prefix + REST_DISALLOWED_CONTENT_TYPES_KEY, comma_separated, ())
     }
     methods: dict[str, set[str]] = {}
+    streams: set[str] = set()
     for method in service.methods:
         name = method.name
         allowed = options.get(name, defaults or {PROTO})
@@ -102,11 +108,13 @@ def provider_formats(url: URL, service: Service) -> tuple[URL, dict[str, set[str
         if not available:
             raise ValueError(f"no compatible Triple content type for {service.interface}.{name}")
         methods[name] = available
+        if method.rpc_type is RpcType.SERVER_STREAM and HTTP_JSON in allowed and http and HTTP_JSON not in blocked:
+            streams.add(name)
     parameters = {k: v for k, v in url.parameters.items() if not is_capability(k)}
     parameters.update(advertise(methods))
     if TRI_HTTP1_PORT_KEY in url.parameters and TRI_CONTENT_TYPES_KEY + ".h1" in parameters:
         parameters[TRI_HTTP1_PORT_KEY] = str(http1_port(url.parameters[TRI_HTTP1_PORT_KEY]))
-    return url.replace(parameters=parameters), methods
+    return url.replace(parameters=parameters), methods, frozenset(streams)
 
 
 def selecting_methods(url: URL, service: Service) -> frozenset[str]:
