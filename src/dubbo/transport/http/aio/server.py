@@ -18,6 +18,7 @@
 import asyncio
 import errno
 import math
+import random
 import typing
 from contextlib import suppress
 from types import TracebackType
@@ -48,6 +49,8 @@ __all__ = ["AioHttpServer"]
 _PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 # Tries at an ephemeral port that is free for TCP but taken for UDP.
 _BIND_ATTEMPTS = 8
+# The dynamic ports of IANA, RFC 6335, where a retry picks one at random.
+_DYNAMIC_PORTS = range(49152, 65536)
 # The errors of a UDP port that is taken, or that Windows reserves (an excluded port range, reported as forbidden).
 _H3_PREFIX = f"{HTTP3_KEY}."
 
@@ -195,23 +198,24 @@ class AioHttpServer(HttpServer):
             return
 
         attempts = _BIND_ATTEMPTS if self._port == 0 else 1
+        port = self._port
         for attempt in range(1, attempts + 1):
-            # Accepting waits until the server owns the listener.
-            listener, address = await create_listener(
-                self._create_connection,
-                self._host,
-                self._port,
-                self._ssl_context,
-                self._ssl_handshake_timeout,
-                keep_alive=self._keep_alive,
-            )
-            self._listener, self._address = listener, address
-            if self._shared is not None:
-                self._shared.address = address
-            if h3 is None:
-                return
-
             try:
+                # Accepting waits until the server owns the listener.
+                listener, address = await create_listener(
+                    self._create_connection,
+                    self._host,
+                    port,
+                    self._ssl_context,
+                    self._ssl_handshake_timeout,
+                    keep_alive=self._keep_alive,
+                )
+                self._listener, self._address = listener, address
+                if self._shared is not None:
+                    self._shared.address = address
+                if h3 is None:
+                    return
+
                 for sock in listener.sockets:
                     await h3.bind(sock.getsockname()[0], address[1])
                 return
@@ -221,6 +225,8 @@ class AioHttpServer(HttpServer):
                 # WSAEACCES on Windows.
                 if not (error.errno == errno.EADDRINUSE or isinstance(error, PermissionError)) or attempt == attempts:
                     raise
+                # Windows hands out ephemeral ports in sequence, which would stay in the reserved range.
+                port = random.randrange(_DYNAMIC_PORTS.start, _DYNAMIC_PORTS.stop)
 
     def _advertise_h3(self) -> None:
         """Have the HTTP/1.1 and HTTP/2 responses name the HTTP/3 port, RFC 7838."""

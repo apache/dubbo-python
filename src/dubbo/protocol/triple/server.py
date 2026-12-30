@@ -20,6 +20,8 @@ from http import HTTPStatus
 from types import TracebackType
 from typing import TYPE_CHECKING, Self
 
+import attrs
+
 from dubbo.constants import (
     DEFAULT_SHUTWAIT,
     HEALTH_ENABLED_KEY,
@@ -50,7 +52,7 @@ from .grpc.headers import is_grpc
 from .grpc.server import serve as serve_grpc
 from .rest import RestHandler
 from .rest.cors import Cors
-from .rest.routes import RoutedMethod, ServedRoute, served_routes
+from .rest.routes import served_routes
 from .routes import MethodKey, RequestKey, ServedMethod, by_request, served_methods
 from .settings import TripleSettings, transport_url
 from .streams import HttpServerStream
@@ -104,8 +106,6 @@ class TripleServer(Resource):
         self.routes: dict[MethodKey, ServedMethod] = {}
         # Methods of the services removed since, whose callers are told to try another server.
         self._unexported: dict[MethodKey, ServedMethod] = {}
-        # The routes plain HTTP reaches each method on, those unexported too.
-        self._rest_routes: dict[MethodKey, tuple[ServedRoute, ...]] = {}
         # Both as gRPC requests find them, made again when either changes.
         self._found: dict[RequestKey, ServedMethod] = {}
         self._gone: dict[RequestKey, ServedMethod] = {}
@@ -178,20 +178,22 @@ class TripleServer(Resource):
         # Paths served again leave the unexported ones, which answer UNAVAILABLE and 503.
         unexported = {key: method for key, method in self._unexported.items() if key not in routes}
         # The REST router is rebuilt first, so that a conflicting HTTP route leaves the server unchanged.
-        rest_routes = self._rest_routes
         if self._rest is None and formats and any(is_http(name) for names in formats.values() for name in names):
             self._rest = RestHandler(self._settings, cors=Cors.from_url(self._transport), url=self._transport)
             self._rest_json = JsonSerialization(self._transport)
         if self._rest is not None and self._rest_json is not None:
             json = self._rest_json
-            added = {
-                key: served_routes(
-                    definition,
-                    method.method,
-                    json,
-                    path=key[0].decode().rsplit("/", 1)[0].lstrip("/"),
-                    explicit=method.formats is not None,
-                    alias=key[0] != f"/{service.path}/{method.method.name}".encode(),
+            routes = {
+                key: attrs.evolve(
+                    method,
+                    rest_routes=served_routes(
+                        definition,
+                        method.method,
+                        json,
+                        path=key[0].decode().rsplit("/", 1)[0].lstrip("/"),
+                        explicit=method.formats is not None,
+                        alias=key[0] != f"/{service.path}/{method.method.name}".encode(),
+                    ),
                 )
                 if rest
                 and method.overloads is None
@@ -199,15 +201,12 @@ class TripleServer(Resource):
                     (method.formats is not None and any(is_http(name) for name in method.formats))
                     or (self._rest_enabled and key[0] == f"/{service.path}/{method.method.name}".encode())
                 )
-                else ()
+                else method
                 for key, method in routes.items()
             }
-            rest_routes = {**rest_routes, **added}
-            self._rest.update(
-                _with_routes({**self.routes, **routes}, rest_routes), _with_routes(unexported, rest_routes)
-            )
+            self._rest.update([*self.routes.values(), *routes.values()], unexported.values())
         self.routes |= routes
-        self._unexported, self._rest_routes = unexported, rest_routes
+        self._unexported = unexported
         self._found, self._gone = by_request(self.routes), by_request(unexported)
         self._report_health()
 
@@ -217,9 +216,7 @@ class TripleServer(Resource):
         self.routes = {key: method for key, method in self.routes.items() if method.service is not service}
         self._found, self._gone = by_request(self.routes), by_request(self._unexported)
         if self._rest is not None:
-            self._rest.update(
-                _with_routes(self.routes, self._rest_routes), _with_routes(self._unexported, self._rest_routes)
-            )
+            self._rest.update(self.routes.values(), self._unexported.values())
         self._report_health()
 
     def check(self, url: URL) -> None:
@@ -313,10 +310,3 @@ class TripleServer(Resource):
             await exchange.send_response(HTTPStatus.NOT_FOUND, ((HttpHeader.CONTENT_LENGTH, b"0"),), end_stream=True)
             return
         await self._rest.serve_exchange(exchange)
-
-
-def _with_routes(
-    methods: Mapping[MethodKey, ServedMethod], routes: Mapping[MethodKey, tuple[ServedRoute, ...]]
-) -> list[RoutedMethod]:
-    """Return each of ``methods`` with the routes plain HTTP reaches it on."""
-    return [(method, routes[key]) for key, method in methods.items()]

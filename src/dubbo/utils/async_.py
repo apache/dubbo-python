@@ -18,6 +18,7 @@
 """Async helpers: tasks ended after a grace period, tasks behind a body, latest values, watches shared, and subscriptions kept up."""
 
 import asyncio
+import copy
 import logging
 import math
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection, Hashable
@@ -35,6 +36,7 @@ __all__ = [
     "Latest",
     "SharedWatches",
     "close_then_abort",
+    "copy_error",
     "create_background_task_group",
     "follow",
     "join_shielded",
@@ -45,6 +47,7 @@ __all__ = [
     "wait_then_cancel",
 ]
 
+E = TypeVar("E", bound=BaseException)
 K = TypeVar("K", bound=Hashable)
 T = TypeVar("T")
 
@@ -429,3 +432,14 @@ class _Keeper:
         await self.exited.wait()
         if self.error is not None:
             raise self.error
+
+
+def copy_error(error: E) -> E:
+    """Return a copy of ``error`` for one of the callers that share it, or ``error`` itself if it cannot be copied.
+
+    Each caller raises its own copy, so that the shared error gathers no traceback.
+    """
+    try:
+        return copy.copy(error)
+    except Exception:
+        return error
