@@ -18,7 +18,7 @@
 import anyio
 import pytest
 
-from dubbo import Invocation, Method, Parameter, Result, RpcError, RpcType, Status
+from dubbo import Result, RpcError, Status, StreamWrapper
 from dubbo.filter import chain_filters
 from dubbo.filter.activecount import active_counts
 from dubbo.filter.actives import ActivesFilter
@@ -119,13 +119,6 @@ async def test_actives_gives_a_call_one_timeout_for_waiting_and_running(url, cal
     assert budgets[1] == pytest.approx(0.07, abs=0.01)
 
 
-def _streaming(method: str) -> Invocation:
-    definition = Method(
-        name=method, rpc_type=RpcType.SERVER_STREAM, request=(Parameter(name="name", type=str),), response=str
-    )
-    return Invocation(interface="com.example.UserService", method=method, definition=definition, arguments=("x",))
-
-
 class _Opening:
     """Opens each call after ``delay`` seconds and records the calls under way meanwhile."""
 
@@ -165,26 +158,44 @@ async def test_actives_lets_each_held_call_in_as_the_calls_ahead_of_it_end(url, 
     assert opening.at_once == [(1, 1)] * 3
 
 
-async def test_actives_counts_a_streaming_call_until_it_opens_and_gives_its_opening_no_timeout(url):
+async def test_actives_gives_the_opening_of_a_streaming_call_no_timeout(url, streaming_call):
     counts = active_counts(url)
     opening = _Opening(counts, url, 0.2)
     invoker = chain_filters(opening, [ActivesFilter(url.update_parameters({"actives": "1", "timeout": "50"}))])
 
-    result = await invoker.invoke(_streaming("watch"))
+    result = await invoker.invoke(streaming_call())
 
-    assert (result, opening.at_once, counts.get(url, "watch")) == (Result(value="watch"), [(1, 1)], 0)
+    assert (result.error, opening.at_once) == (None, [(1, 1)])
 
 
-async def test_actives_fails_a_streaming_call_held_beyond_its_timeout_as_unavailable(url):
+@pytest.mark.parametrize("actives", ["0", "1"], ids=["no-limit", "limit"])
+async def test_open_streams_count_as_under_way_but_take_no_room_of_actives(
+    actives, ending, stream, streaming_call, url
+):
+    filter_ = ActivesFilter(url.update_parameters({"actives": actives, "timeout": "50"}))
+    counts = active_counts(url)
+
+    async def open_() -> StreamWrapper:
+        result = await filter_.invoke(ending(Result(value=stream())).invoke, streaming_call())
+        assert result.error is None
+        return result.value
+
+    async with await open_(), await open_():
+        assert counts.get(url, "watch") == 2
+
+    assert counts.get(url, "watch") == 0
+
+
+async def test_actives_fails_a_streaming_call_held_beyond_its_timeout_as_unavailable(url, streaming_call):
     counts = active_counts(url)
     opening = _Opening(counts, url, 1)
     invoker = chain_filters(opening, [ActivesFilter(url.update_parameters({"actives": "1", "watch.timeout": "50"}))])
     results: list[Result] = []
 
     async with anyio.create_task_group() as tasks:
-        tasks.start_soon(invoker.invoke, _streaming("watch"))
+        tasks.start_soon(invoker.invoke, streaming_call())
         await anyio.wait_all_tasks_blocked()
-        results.append(await invoker.invoke(_streaming("watch")))
+        results.append(await invoker.invoke(streaming_call()))
 
     [held] = results
     assert isinstance(held.error, RpcError)
